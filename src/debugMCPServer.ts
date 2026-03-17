@@ -344,6 +344,16 @@ export class DebugMCPServer {
                     logger.info('MCP transport closed');
                 });
 
+                // FIX: Close any existing transport connection before connecting a new one.
+                // This prevents "Already connected to a transport" errors when a previous
+                // long-running request (e.g., continue_execution with 180s timeout) is still
+                // holding the connection open and a new request arrives.
+                try {
+                    await this.mcpServer!.close();
+                } catch (e) {
+                    // Ignore errors from closing - transport may already be closed
+                }
+
                 // Connect the MCP server to this transport
                 await this.mcpServer!.connect(transport);
                 
