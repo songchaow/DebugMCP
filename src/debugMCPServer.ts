@@ -17,7 +17,12 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 
 /**
  * Main MCP server class that exposes debugging functionality as tools and resources.
- * Uses the official @modelcontextprotocol/sdk with SSE transport over express.
+ * Uses the official @modelcontextprotocol/sdk with Streamable HTTP transport over express.
+ * 
+ * Concurrency model:
+ * - Each HTTP POST to /mcp creates a new StreamableHTTPServerTransport (stateless mode)
+ * - A connection mutex ensures that only one transport is being connected at a time
+ * - The DebuggingHandler internally queues all debugging operations for serial execution
  */
 export class DebugMCPServer {
     private mcpServer: McpServer | null = null;
@@ -26,6 +31,9 @@ export class DebugMCPServer {
     private initialized: boolean = false;
     private debuggingHandler: IDebuggingHandler;
     private transports: Map<string, StreamableHTTPServerTransport> = new Map();
+    
+    // Connection mutex: ensures close→connect is atomic and concurrent requests wait
+    private connectionMutex: Promise<void> = Promise.resolve();
 
     constructor(port: number, timeoutInSeconds: number) {
         // Initialize the debugging components with dependency injection
@@ -344,20 +352,37 @@ export class DebugMCPServer {
                     logger.info('MCP transport closed');
                 });
 
-                // FIX: Close any existing transport connection before connecting a new one.
-                // This prevents "Already connected to a transport" errors when a previous
-                // long-running request (e.g., continue_execution with 180s timeout) is still
-                // holding the connection open and a new request arrives.
-                try {
-                    await this.mcpServer!.close();
-                } catch (e) {
-                    // Ignore errors from closing - transport may already be closed
-                }
+                // Use a mutex to serialize transport connections.
+                // This ensures that if multiple requests arrive nearly simultaneously,
+                // they wait for the previous close→connect cycle to complete
+                // instead of racing and causing "Already connected" errors.
+                const previousMutex = this.connectionMutex;
+                let releaseMutex: () => void;
+                this.connectionMutex = new Promise<void>(resolve => { releaseMutex = resolve; });
 
-                // Connect the MCP server to this transport
-                await this.mcpServer!.connect(transport);
+                try {
+                    // Wait for any previous connection cycle to finish
+                    await previousMutex;
+
+                    // Close any existing transport connection before connecting a new one.
+                    // This prevents "Already connected to a transport" errors when a previous
+                    // long-running request is still holding the connection open.
+                    try {
+                        await this.mcpServer!.close();
+                    } catch (e) {
+                        // Ignore errors from closing - transport may already be closed
+                    }
+
+                    // Connect the MCP server to this transport
+                    await this.mcpServer!.connect(transport);
+                } finally {
+                    // Release the mutex so the next request can proceed
+                    releaseMutex!();
+                }
                 
-                // Handle the incoming request
+                // Handle the incoming request (this can be long-running for operations
+                // like continue_execution, but the mutex is already released so new
+                // requests can proceed to close→connect this transport if needed)
                 await transport.handleRequest(req, res, req.body);
             });
 

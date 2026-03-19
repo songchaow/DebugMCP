@@ -26,12 +26,69 @@ export interface IDebuggingHandler {
 }
 
 /**
- * Handles debugging operations using the executor and configuration manager
+ * A simple async operation queue that ensures operations execute one at a time.
+ * This prevents concurrent DAP requests from interfering with each other,
+ * which is a common cause of "no response" issues when multiple requests
+ * arrive nearly simultaneously.
+ */
+class OperationQueue {
+    private queue: Array<{
+        operation: () => Promise<any>;
+        resolve: (value: any) => void;
+        reject: (reason: any) => void;
+        name: string;
+    }> = [];
+    private running = false;
+
+    /**
+     * Enqueue an operation. Returns a promise that resolves when the operation completes.
+     */
+    async enqueue<T>(name: string, operation: () => Promise<T>): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+            this.queue.push({ operation, resolve, reject, name });
+            logger.info(`[Queue] Enqueued operation: ${name} (queue depth: ${this.queue.length})`);
+            this.processNext();
+        });
+    }
+
+    private async processNext(): Promise<void> {
+        if (this.running || this.queue.length === 0) {
+            return;
+        }
+        this.running = true;
+        const { operation, resolve, reject, name } = this.queue.shift()!;
+        logger.info(`[Queue] Starting operation: ${name} (remaining: ${this.queue.length})`);
+        try {
+            const result = await operation();
+            resolve(result);
+        } catch (error) {
+            reject(error);
+        } finally {
+            this.running = false;
+            logger.info(`[Queue] Completed operation: ${name}`);
+            // Process next item in queue
+            this.processNext();
+        }
+    }
+}
+
+/**
+ * Handles debugging operations using the executor and configuration manager.
+ * 
+ * All debug operations are serialized through an OperationQueue to prevent
+ * concurrent DAP requests from conflicting. Operations that read debugger state
+ * (get_variables, evaluate_expression) include automatic retry logic to handle
+ * transient failures when the debugger hasn't fully settled.
  */
 export class DebuggingHandler implements IDebuggingHandler {
     private readonly numNextLines: number = 3;
     private readonly executionDelay: number = 300; // ms to wait for debugger updates
     private readonly timeoutInSeconds: number;
+    private readonly operationQueue = new OperationQueue();
+
+    // Retry configuration for read operations (get_variables, evaluate_expression)
+    private readonly maxRetries: number = 3;
+    private readonly retryDelayMs: number = 500;
 
     constructor(
         private readonly executor: IDebuggingExecutor,
@@ -50,6 +107,28 @@ export class DebuggingHandler implements IDebuggingHandler {
     }
 
     /**
+     * Helper: execute an async operation with automatic retries.
+     * Used for read operations (get_variables, evaluate_expression) that may fail
+     * transiently when the debugger state hasn't fully settled.
+     */
+    private async withRetry<T>(operationName: string, operation: () => Promise<T>): Promise<T> {
+        let lastError: Error | undefined;
+        for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+            try {
+                return await operation();
+            } catch (error) {
+                lastError = error instanceof Error ? error : new Error(String(error));
+                if (attempt < this.maxRetries) {
+                    const delay = this.retryDelayMs * Math.pow(2, attempt); // exponential: 500, 1000, 2000
+                    logger.info(`[Retry] ${operationName} failed (attempt ${attempt + 1}/${this.maxRetries + 1}), retrying in ${delay}ms: ${lastError.message}`);
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                }
+            }
+        }
+        throw lastError ?? new Error(`${operationName} failed after ${this.maxRetries + 1} attempts`);
+    }
+
+    /**
      * Start a debugging session
      */
     public async handleStartDebugging(args: { 
@@ -58,370 +137,395 @@ export class DebuggingHandler implements IDebuggingHandler {
         testName?: string;
         configurationName?: string;
     }): Promise<string> {
-        const { fileFullPath, workingDirectory, testName, configurationName } = args;
-        
-        try {            
-            let selectedConfigName = configurationName ?? await this.configManager.promptForConfiguration(workingDirectory);
+        return this.operationQueue.enqueue('start_debugging', async () => {
+            const { fileFullPath, workingDirectory, testName, configurationName } = args;
             
-            // Get debug configuration from launch.json or create default
-            const debugConfig = await this.configManager.getDebugConfig(
-                workingDirectory, 
-                fileFullPath, 
-                selectedConfigName,
-                testName
-            );
+            try {            
+                let selectedConfigName = configurationName ?? await this.configManager.promptForConfiguration(workingDirectory);
+                
+                // Get debug configuration from launch.json or create default
+                const debugConfig = await this.configManager.getDebugConfig(
+                    workingDirectory, 
+                    fileFullPath, 
+                    selectedConfigName,
+                    testName
+                );
 
-            const started = await this.executor.startDebugging(workingDirectory, debugConfig);
-            if (started) {
-                // Wait for debug session to become active using exponential backoff
-                const sessionActive = await this.waitForActiveDebugSession();
-                
-                if (!sessionActive) {
-                    throw new Error('Debug session started but failed to become active within timeout period');
+                const started = await this.executor.startDebugging(workingDirectory, debugConfig);
+                if (started) {
+                    // Wait for debug session to become active using exponential backoff
+                    const sessionActive = await this.waitForActiveDebugSession();
+                    
+                    if (!sessionActive) {
+                        throw new Error('Debug session started but failed to become active within timeout period');
+                    }
+                    
+                    // return also the current state
+                    const configInfo = selectedConfigName ? ` using configuration '${selectedConfigName}'` : ' with default configuration';
+                    const testInfo = testName ? ` (test: ${testName})` : '';
+                    const currentState = await this.executor.getCurrentDebugState(this.numNextLines);
+                    return `Debug session started successfully for: ${fileFullPath}${configInfo}${testInfo}. Current state: ${currentState.toString()}`;
+                } else {
+                    throw new Error('Failed to start debug session. Make sure the appropriate language extension is installed.');
                 }
-                
-                // return also the current state
-                const configInfo = selectedConfigName ? ` using configuration '${selectedConfigName}'` : ' with default configuration';
-                const testInfo = testName ? ` (test: ${testName})` : '';
-                const currentState = await this.executor.getCurrentDebugState(this.numNextLines);
-                return `Debug session started successfully for: ${fileFullPath}${configInfo}${testInfo}. Current state: ${currentState.toString()}`;
-            } else {
-                throw new Error('Failed to start debug session. Make sure the appropriate language extension is installed.');
+            } catch (error) {
+                throw new Error(`Error starting debug session: ${error}`);
             }
-        } catch (error) {
-            throw new Error(`Error starting debug session: ${error}`);
-        }
+        });
     }
 
     /**
      * Stop the current debugging session
      */
     public async handleStopDebugging(): Promise<string> {
-        try {
-            if (!(await this.executor.hasActiveSession())) {
-                return 'No active debug session to stop';
+        return this.operationQueue.enqueue('stop_debugging', async () => {
+            try {
+                if (!(await this.executor.hasActiveSession())) {
+                    return 'No active debug session to stop';
+                }
+
+                await this.executor.stopDebugging();
+
+                // Add drill-down reminder
+                return 'Debug session stopped successfully\n\n' + this.getRootCauseAnalysisCheckpointMessage();
+            } catch (error) {
+                throw new Error(`Error stopping debug session: ${error}`);
             }
-
-            await this.executor.stopDebugging();
-
-            // Add drill-down reminder
-            return 'Debug session stopped successfully\n\n' + this.getRootCauseAnalysisCheckpointMessage();
-        } catch (error) {
-            throw new Error(`Error stopping debug session: ${error}`);
-        }
+        });
     }
 
     /**
      * Clear all breakpoints
      */
     public async handleClearAllBreakpoints(): Promise<string> {
-        try {
-            const breakpointCount = this.executor.getBreakpoints().length;
-            
-            if (breakpointCount === 0) {
-                return 'No breakpoints to clear';
-            }
+        return this.operationQueue.enqueue('clear_all_breakpoints', async () => {
+            try {
+                const breakpointCount = this.executor.getBreakpoints().length;
+                
+                if (breakpointCount === 0) {
+                    return 'No breakpoints to clear';
+                }
 
-            this.executor.clearAllBreakpoints();
-            return `Successfully cleared ${breakpointCount} breakpoint(s)`;
-        } catch (error) {
-            throw new Error(`Error clearing breakpoints: ${error}`);
-        }
+                this.executor.clearAllBreakpoints();
+                return `Successfully cleared ${breakpointCount} breakpoint(s)`;
+            } catch (error) {
+                throw new Error(`Error clearing breakpoints: ${error}`);
+            }
+        });
     }
 
     /**
      * Execute step over command(s)
      */
     public async handleStepOver(args?: { steps?: number }): Promise<string> {
-        try {
-            if (!(await this.executor.hasActiveSession())) {
-                throw new Error('Debug session is not ready. Please wait for initialization to complete.');
+        return this.operationQueue.enqueue('step_over', async () => {
+            try {
+                if (!(await this.executor.hasActiveSession())) {
+                    throw new Error('Debug session is not ready. Please wait for initialization to complete.');
+                }
+
+                // Get the state before executing the command
+                const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
+
+                await this.executor.stepOver();
+                
+                // Wait for debugger state to change
+                const afterState = await this.waitForStateChange(beforeState);
+
+                return afterState.toString();
+            } catch (error) {
+                throw new Error(`Error executing step over: ${error}`);
             }
-
-            // Get the state before executing the command
-            const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
-
-            await this.executor.stepOver();
-            
-            // Wait for debugger state to change
-            const afterState = await this.waitForStateChange(beforeState);
-
-            return afterState.toString();
-        } catch (error) {
-            throw new Error(`Error executing step over: ${error}`);
-        }
+        });
     }
 
     /**
      * Execute step into command
      */
     public async handleStepInto(): Promise<string> {
-        try {
-            if (!(await this.executor.hasActiveSession())) {
-                throw new Error('Debug session is not ready. Please wait for initialization to complete.');
+        return this.operationQueue.enqueue('step_into', async () => {
+            try {
+                if (!(await this.executor.hasActiveSession())) {
+                    throw new Error('Debug session is not ready. Please wait for initialization to complete.');
+                }
+
+                // Get the state before executing the command
+                const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
+
+                await this.executor.stepInto();
+                
+                // Wait for debugger state to change
+                const afterState = await this.waitForStateChange(beforeState);
+                
+                return afterState.toString();
+            } catch (error) {
+                throw new Error(`Error executing step into: ${error}`);
             }
-
-            // Get the state before executing the command
-            const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
-
-            await this.executor.stepInto();
-            
-            // Wait for debugger state to change
-            const afterState = await this.waitForStateChange(beforeState);
-            
-            return afterState.toString();
-        } catch (error) {
-            throw new Error(`Error executing step into: ${error}`);
-        }
+        });
     }
 
     /**
      * Execute step out command
      */
     public async handleStepOut(): Promise<string> {
-        try {
-            if (!(await this.executor.hasActiveSession())) {
-                throw new Error('Debug session is not ready. Please wait for initialization to complete.');
+        return this.operationQueue.enqueue('step_out', async () => {
+            try {
+                if (!(await this.executor.hasActiveSession())) {
+                    throw new Error('Debug session is not ready. Please wait for initialization to complete.');
+                }
+
+                // Get the state before executing the command
+                const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
+
+                await this.executor.stepOut();
+                
+                // Wait for debugger state to change
+                const afterState = await this.waitForStateChange(beforeState);
+                
+                return afterState.toString();
+            } catch (error) {
+                throw new Error(`Error executing step out: ${error}`);
             }
-
-            // Get the state before executing the command
-            const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
-
-            await this.executor.stepOut();
-            
-            // Wait for debugger state to change
-            const afterState = await this.waitForStateChange(beforeState);
-            
-            return afterState.toString();
-        } catch (error) {
-            throw new Error(`Error executing step out: ${error}`);
-        }
+        });
     }
 
     /**
      * Continue execution
      */
     public async handleContinue(): Promise<string> {
-        try {
-            if (!(await this.executor.hasActiveSession())) {
-                throw new Error('Debug session is not ready. Please wait for initialization to complete.');
+        return this.operationQueue.enqueue('continue_execution', async () => {
+            try {
+                if (!(await this.executor.hasActiveSession())) {
+                    throw new Error('Debug session is not ready. Please wait for initialization to complete.');
+                }
+
+                // Get the state before executing the command
+                const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
+
+                await this.executor.continue();
+                
+                // Wait for debugger state to change
+                const afterState = await this.waitForStateChange(beforeState);
+                
+                return afterState.toString();
+            } catch (error) {
+                throw new Error(`Error executing continue: ${error}`);
             }
-
-            // Get the state before executing the command
-            const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
-
-            await this.executor.continue();
-            
-            // Wait for debugger state to change
-            const afterState = await this.waitForStateChange(beforeState);
-            
-            return afterState.toString();
-        } catch (error) {
-            throw new Error(`Error executing continue: ${error}`);
-        }
+        });
     }
 
     /**
      * Restart the debugging session
      */
     public async handleRestart(): Promise<string> {
-        try {
-            if (!(await this.executor.hasActiveSession())) {
-                throw new Error('No active debug session to restart');
+        return this.operationQueue.enqueue('restart_debugging', async () => {
+            try {
+                if (!(await this.executor.hasActiveSession())) {
+                    throw new Error('No active debug session to restart');
+                }
+
+                await this.executor.restart();
+                
+                // Wait for debugger to restart
+                await new Promise(resolve => setTimeout(resolve, this.executionDelay));
+
+                return 'Debug session restarted successfully';
+            } catch (error) {
+                throw new Error(`Error restarting debug session: ${error}`);
             }
-
-            await this.executor.restart();
-            
-            // Wait for debugger to restart
-            await new Promise(resolve => setTimeout(resolve, this.executionDelay));
-
-            return 'Debug session restarted successfully';
-        } catch (error) {
-            throw new Error(`Error restarting debug session: ${error}`);
-        }
+        });
     }
 
     /**
      * Add a breakpoint at specified location
      */
     public async handleAddBreakpoint(args: { fileFullPath: string; lineContent: string }): Promise<string> {
-        const { fileFullPath, lineContent } = args;
-        
-        try {
-            // Find the line number containing the line content
-            const document = await vscode.workspace.openTextDocument(vscode.Uri.file(fileFullPath));
-            const text = document.getText();
-            const lines = text.split(/\r?\n/);
-            const matchingLineNumbers: number[] = [];
+        return this.operationQueue.enqueue('add_breakpoint', async () => {
+            const { fileFullPath, lineContent } = args;
             
-            for (let i = 0; i < lines.length; i++) {
-                if (lines[i].includes(lineContent)) {
-                    matchingLineNumbers.push(i + 1); // Convert to 1-based line numbers
+            try {
+                // Find the line number containing the line content
+                const document = await vscode.workspace.openTextDocument(vscode.Uri.file(fileFullPath));
+                const text = document.getText();
+                const lines = text.split(/\r?\n/);
+                const matchingLineNumbers: number[] = [];
+                
+                for (let i = 0; i < lines.length; i++) {
+                    if (lines[i].includes(lineContent)) {
+                        matchingLineNumbers.push(i + 1); // Convert to 1-based line numbers
+                    }
                 }
+                
+                if (matchingLineNumbers.length === 0) {
+                    throw new Error(`Could not find any lines containing: ${lineContent}`);
+                }
+                
+                const uri = vscode.Uri.file(fileFullPath);
+                
+                // Add breakpoints to all matching lines
+                for (const lineNumber of matchingLineNumbers) {
+                    await this.executor.addBreakpoint(uri, lineNumber);
+                }
+                
+                if (matchingLineNumbers.length === 1) {
+                    return `Breakpoint added at ${fileFullPath}:${matchingLineNumbers[0]}`;
+                } else {
+                    const linesList = matchingLineNumbers.join(', ');
+                    return `Breakpoints added at ${matchingLineNumbers.length} locations in ${fileFullPath}: lines ${linesList}`;
+                }
+            } catch (error) {
+                throw new Error(`Error adding breakpoint: ${error}`);
             }
-            
-            if (matchingLineNumbers.length === 0) {
-                throw new Error(`Could not find any lines containing: ${lineContent}`);
-            }
-            
-            const uri = vscode.Uri.file(fileFullPath);
-            
-            // Add breakpoints to all matching lines
-            for (const lineNumber of matchingLineNumbers) {
-                await this.executor.addBreakpoint(uri, lineNumber);
-            }
-            
-            if (matchingLineNumbers.length === 1) {
-                return `Breakpoint added at ${fileFullPath}:${matchingLineNumbers[0]}`;
-            } else {
-                const linesList = matchingLineNumbers.join(', ');
-                return `Breakpoints added at ${matchingLineNumbers.length} locations in ${fileFullPath}: lines ${linesList}`;
-            }
-        } catch (error) {
-            throw new Error(`Error adding breakpoint: ${error}`);
-        }
+        });
     }
 
     /**
      * Remove a breakpoint from specified location
      */
     public async handleRemoveBreakpoint(args: { fileFullPath: string; line: number }): Promise<string> {
-        const { fileFullPath, line } = args;
-        
-        try {
-            const uri = vscode.Uri.file(fileFullPath);
+        return this.operationQueue.enqueue('remove_breakpoint', async () => {
+            const { fileFullPath, line } = args;
             
-            // Check if breakpoint exists at this location
-            const breakpoints = this.executor.getBreakpoints();
-            const existingBreakpoint = breakpoints.find(bp => {
-                if (bp instanceof vscode.SourceBreakpoint) {
-                    return bp.location.uri.toString() === uri.toString() && 
-                           bp.location.range.start.line === line - 1;
+            try {
+                const uri = vscode.Uri.file(fileFullPath);
+                
+                // Check if breakpoint exists at this location
+                const breakpoints = this.executor.getBreakpoints();
+                const existingBreakpoint = breakpoints.find(bp => {
+                    if (bp instanceof vscode.SourceBreakpoint) {
+                        return bp.location.uri.toString() === uri.toString() && 
+                               bp.location.range.start.line === line - 1;
+                    }
+                    return false;
+                });
+                
+                if (!existingBreakpoint) {
+                    return `No breakpoint found at ${fileFullPath}:${line}`;
                 }
-                return false;
-            });
-            
-            if (!existingBreakpoint) {
-                return `No breakpoint found at ${fileFullPath}:${line}`;
+                
+                await this.executor.removeBreakpoint(uri, line);
+                return `Breakpoint removed from ${fileFullPath}:${line}`;
+            } catch (error) {
+                throw new Error(`Error removing breakpoint: ${error}`);
             }
-            
-            await this.executor.removeBreakpoint(uri, line);
-            return `Breakpoint removed from ${fileFullPath}:${line}`;
-        } catch (error) {
-            throw new Error(`Error removing breakpoint: ${error}`);
-        }
+        });
     }
 
     /**
      * List all active breakpoints
      */
     public async handleListBreakpoints(): Promise<string> {
-        try {
-            const breakpoints = this.executor.getBreakpoints();
-            
-            if (breakpoints.length === 0) {
-                return 'No breakpoints currently set';
-            }
-
-            let breakpointList = 'Active Breakpoints:\n';
-            breakpoints.forEach((bp, index) => {
-                if (bp instanceof vscode.SourceBreakpoint) {
-                    const fileName = bp.location.uri.fsPath.split(/[/\\]/).pop();
-                    const line = bp.location.range.start.line + 1;
-                    breakpointList += `${index + 1}. ${fileName}:${line}\n`;
-                } else if (bp instanceof vscode.FunctionBreakpoint) {
-                    breakpointList += `${index + 1}. Function: ${bp.functionName}\n`;
+        return this.operationQueue.enqueue('list_breakpoints', async () => {
+            try {
+                const breakpoints = this.executor.getBreakpoints();
+                
+                if (breakpoints.length === 0) {
+                    return 'No breakpoints currently set';
                 }
-            });
 
-            return breakpointList;
-        } catch (error) {
-            throw new Error(`Error listing breakpoints: ${error}`);
-        }
+                let breakpointList = 'Active Breakpoints:\n';
+                breakpoints.forEach((bp, index) => {
+                    if (bp instanceof vscode.SourceBreakpoint) {
+                        const fileName = bp.location.uri.fsPath.split(/[/\\]/).pop();
+                        const line = bp.location.range.start.line + 1;
+                        breakpointList += `${index + 1}. ${fileName}:${line}\n`;
+                    } else if (bp instanceof vscode.FunctionBreakpoint) {
+                        breakpointList += `${index + 1}. Function: ${bp.functionName}\n`;
+                    }
+                });
+
+                return breakpointList;
+            } catch (error) {
+                throw new Error(`Error listing breakpoints: ${error}`);
+            }
+        });
     }
 
     /**
-     * Get variables from current debug context
+     * Get variables from current debug context.
+     * Includes automatic retry logic since the debugger may not have fully settled
+     * after a step/continue operation, especially when requests arrive rapidly.
      */
     public async handleGetVariables(args: { scope?: 'local' | 'global' | 'all' }): Promise<string> {
-        const { scope = 'all' } = args;
-        
-        try {
-            if (!(await this.executor.hasActiveSession())) {
-                throw new Error('Debug session is not ready. Start debugging first and ensure execution is paused.');
-            }
-
-            const activeStackItem = vscode.debug.activeStackItem;
-            if (!activeStackItem || !('frameId' in activeStackItem)) {
-                throw new Error('No active stack frame. Make sure execution is paused at a breakpoint.');
-            }
-
-            const variablesData = await this.executor.getVariables(activeStackItem.frameId, scope);
+        return this.operationQueue.enqueue('get_variables', async () => {
+            const { scope = 'all' } = args;
             
-            if (!variablesData.scopes || variablesData.scopes.length === 0) {
-                return 'No variable scopes available at current execution point.';
-            }
-
-            let variablesInfo = 'Variables:\n==========\n\n';
-
-            for (const scopeItem of variablesData.scopes) {
-                variablesInfo += `${scopeItem.name}:\n`;
-                
-                if (scopeItem.error) {
-                    variablesInfo += `  Error retrieving variables: ${scopeItem.error}\n`;
-                } else if (scopeItem.variables && scopeItem.variables.length > 0) {
-                    for (const variable of scopeItem.variables) {
-                        variablesInfo += `  ${variable.name}: ${variable.value}`;
-                        if (variable.type) {
-                            variablesInfo += ` (${variable.type})`;
-                        }
-                        variablesInfo += '\n';
-                    }
-                } else {
-                    variablesInfo += '  No variables in this scope\n';
+            return this.withRetry('get_variables', async () => {
+                if (!(await this.executor.hasActiveSession())) {
+                    throw new Error('Debug session is not ready. Start debugging first and ensure execution is paused.');
                 }
-                
-                variablesInfo += '\n';
-            }
 
-            return variablesInfo;
-        } catch (error) {
-            throw new Error(`Error getting variables: ${error}`);
-        }
+                const activeStackItem = vscode.debug.activeStackItem;
+                if (!activeStackItem || !('frameId' in activeStackItem)) {
+                    throw new Error('No active stack frame. Make sure execution is paused at a breakpoint.');
+                }
+
+                const variablesData = await this.executor.getVariables(activeStackItem.frameId, scope);
+                
+                if (!variablesData.scopes || variablesData.scopes.length === 0) {
+                    return 'No variable scopes available at current execution point.';
+                }
+
+                let variablesInfo = 'Variables:\n==========\n\n';
+
+                for (const scopeItem of variablesData.scopes) {
+                    variablesInfo += `${scopeItem.name}:\n`;
+                    
+                    if (scopeItem.error) {
+                        variablesInfo += `  Error retrieving variables: ${scopeItem.error}\n`;
+                    } else if (scopeItem.variables && scopeItem.variables.length > 0) {
+                        for (const variable of scopeItem.variables) {
+                            variablesInfo += `  ${variable.name}: ${variable.value}`;
+                            if (variable.type) {
+                                variablesInfo += ` (${variable.type})`;
+                            }
+                            variablesInfo += '\n';
+                        }
+                    } else {
+                        variablesInfo += '  No variables in this scope\n';
+                    }
+                    
+                    variablesInfo += '\n';
+                }
+
+                return variablesInfo;
+            });
+        });
     }
 
     /**
-     * Evaluate an expression in current debug context
+     * Evaluate an expression in current debug context.
+     * Includes automatic retry logic since the debugger may not have fully settled.
      */
     public async handleEvaluateExpression(args: { expression: string }): Promise<string> {
-        const { expression } = args;
-        
-        try {
-            if (!(await this.executor.hasActiveSession())) {
-                throw new Error('Debug session is not ready. Start debugging first and ensure execution is paused.');
-            }
-
-            const activeStackItem = vscode.debug.activeStackItem;
-            if (!activeStackItem || !('frameId' in activeStackItem)) {
-                throw new Error('No active stack frame. Make sure execution is paused at a breakpoint.');
-            }
-
-            const response = await this.executor.evaluateExpression(expression, activeStackItem.frameId);
-
-            if (response && response.result !== undefined) {
-                let resultText = `Expression: ${expression}\n`;
-                resultText += `Result: ${response.result}`;
-                if (response.type) {
-                    resultText += ` (${response.type})`;
+        return this.operationQueue.enqueue('evaluate_expression', async () => {
+            const { expression } = args;
+            
+            return this.withRetry('evaluate_expression', async () => {
+                if (!(await this.executor.hasActiveSession())) {
+                    throw new Error('Debug session is not ready. Start debugging first and ensure execution is paused.');
                 }
 
-                return resultText;
-            } else {
-                throw new Error('Failed to evaluate expression');
-            }
-        } catch (error) {
-            throw new Error(`Error evaluating expression: ${error}`);
-        }
+                const activeStackItem = vscode.debug.activeStackItem;
+                if (!activeStackItem || !('frameId' in activeStackItem)) {
+                    throw new Error('No active stack frame. Make sure execution is paused at a breakpoint.');
+                }
+
+                const response = await this.executor.evaluateExpression(expression, activeStackItem.frameId);
+
+                if (response && response.result !== undefined) {
+                    let resultText = `Expression: ${expression}\n`;
+                    resultText += `Result: ${response.result}`;
+                    if (response.type) {
+                        resultText += ` (${response.type})`;
+                    }
+
+                    return resultText;
+                } else {
+                    throw new Error('Failed to evaluate expression');
+                }
+            });
+        });
     }
 
     /**
