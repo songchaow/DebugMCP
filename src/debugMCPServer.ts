@@ -18,22 +18,18 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 /**
  * Main MCP server class that exposes debugging functionality as tools and resources.
  * Uses the official @modelcontextprotocol/sdk with Streamable HTTP transport over express.
- * 
+ *
  * Concurrency model:
- * - Each HTTP POST to /mcp creates a new StreamableHTTPServerTransport (stateless mode)
- * - A connection mutex ensures that only one transport is being connected at a time
+ * - Each HTTP POST to /mcp creates a per-request McpServer + Transport pair (stateless mode)
+ * - All per-request McpServer instances share the same DebuggingHandler
  * - The DebuggingHandler internally queues all debugging operations for serial execution
+ * - This avoids the need for a connection mutex and prevents close() from killing in-flight requests
  */
 export class DebugMCPServer {
-    private mcpServer: McpServer | null = null;
     private httpServer: http.Server | null = null;
     private port: number;
     private initialized: boolean = false;
     private debuggingHandler: IDebuggingHandler;
-    private transports: Map<string, StreamableHTTPServerTransport> = new Map();
-    
-    // Connection mutex: ensures close→connect is atomic and concurrent requests wait
-    private connectionMutex: Promise<void> = Promise.resolve();
 
     constructor(port: number, timeoutInSeconds: number) {
         // Initialize the debugging components with dependency injection
@@ -51,22 +47,31 @@ export class DebugMCPServer {
             return;
         }
 
-        this.mcpServer = new McpServer({
-            name: 'debugmcp',
-            version: '1.0.0',
-        });
-
-        this.setupTools();
-        this.setupResources();
         this.initialized = true;
     }
 
     /**
-     * Setup MCP tools that delegate to the debugging handler
+     * Create a per-request McpServer instance with all tools and resources registered.
+     * Each request gets its own McpServer to avoid close() killing in-flight requests.
+     * The underlying DebuggingHandler (with its OperationQueue) is shared across all instances.
      */
-    private setupTools() {
+    private createMcpServer(): McpServer {
+        const server = new McpServer({
+            name: 'debugmcp',
+            version: '1.0.0',
+        });
+
+        this.registerTools(server);
+        this.registerResources(server);
+        return server;
+    }
+
+    /**
+     * Register MCP tools on the given server instance, delegating to the shared debugging handler
+     */
+    private registerTools(server: McpServer) {
         // Get debug instructions tool (for clients that don't support MCP resources like GitHub Copilot)
-        this.mcpServer!.registerTool('get_debug_instructions', {
+        server.registerTool('get_debug_instructions', {
             description: 'Get the debugging guide with step-by-step instructions for effective debugging. ' +
                 'Returns comprehensive guidance including breakpoint strategies, root cause analysis framework, ' +
                 'and best practices. Call this before starting a debug session.',
@@ -76,7 +81,7 @@ export class DebugMCPServer {
         });
 
         // Start debugging tool
-        this.mcpServer!.registerTool('start_debugging', {
+        server.registerTool('start_debugging', {
             description: 'IMPORTANT DEBUGGING TOOL - Start a debug session for a code file' +
                 '\n\nUSE THIS WHEN:' +
                 '\n• Any bug, error, or unexpected behavior occurs' +
@@ -115,7 +120,7 @@ export class DebugMCPServer {
         });
 
         // Stop debugging tool
-        this.mcpServer!.registerTool('stop_debugging', {
+        server.registerTool('stop_debugging', {
             description: 'Stop the current debug session',
         }, async () => {
             const result = await this.debuggingHandler.handleStopDebugging();
@@ -123,7 +128,7 @@ export class DebugMCPServer {
         });
 
         // Step over tool
-        this.mcpServer!.registerTool('step_over', {
+        server.registerTool('step_over', {
             description: 'Execute the current line of code without diving into it.',
         }, async () => {
             const result = await this.debuggingHandler.handleStepOver();
@@ -131,7 +136,7 @@ export class DebugMCPServer {
         });
 
         // Step into tool
-        this.mcpServer!.registerTool('step_into', {
+        server.registerTool('step_into', {
             description: 'Dive into the current line of code.',
         }, async () => {
             const result = await this.debuggingHandler.handleStepInto();
@@ -139,7 +144,7 @@ export class DebugMCPServer {
         });
 
         // Step out tool
-        this.mcpServer!.registerTool('step_out', {
+        server.registerTool('step_out', {
             description: 'Step out of the current function',
         }, async () => {
             const result = await this.debuggingHandler.handleStepOut();
@@ -147,7 +152,7 @@ export class DebugMCPServer {
         });
 
         // Continue execution tool
-        this.mcpServer!.registerTool('continue_execution', {
+        server.registerTool('continue_execution', {
             description: 'Resume program execution until the next breakpoint is hit or the program completes.',
         }, async () => {
             const result = await this.debuggingHandler.handleContinue();
@@ -155,7 +160,7 @@ export class DebugMCPServer {
         });
 
         // Restart debugging tool
-        this.mcpServer!.registerTool('restart_debugging', {
+        server.registerTool('restart_debugging', {
             description: 'Restart the debug session from the beginning with the same configuration.',
         }, async () => {
             const result = await this.debuggingHandler.handleRestart();
@@ -163,7 +168,7 @@ export class DebugMCPServer {
         });
 
         // Add breakpoint tool
-        this.mcpServer!.registerTool('add_breakpoint', {
+        server.registerTool('add_breakpoint', {
             description: 'Set a breakpoint to pause execution at a critical line of code. Essential for debugging: pause before potential errors, examine state at decision points, or verify code paths. Breakpoints let you inspect variables and control flow at exact moments.',
             inputSchema: {
                 fileFullPath: z.string().describe('Full path to the file'),
@@ -175,7 +180,7 @@ export class DebugMCPServer {
         });
 
         // Remove breakpoint tool
-        this.mcpServer!.registerTool('remove_breakpoint', {
+        server.registerTool('remove_breakpoint', {
             description: 'Remove a breakpoint that is no longer needed.',
             inputSchema: {
                 fileFullPath: z.string().describe('Full path to the file'),
@@ -187,7 +192,7 @@ export class DebugMCPServer {
         });
 
         // Clear all breakpoints tool
-        this.mcpServer!.registerTool('clear_all_breakpoints', {
+        server.registerTool('clear_all_breakpoints', {
             description: 'Clear all breakpoints at once. Use this after verifying the root cause to clean up before moving on to the next task.',
         }, async () => {
             const result = await this.debuggingHandler.handleClearAllBreakpoints();
@@ -195,7 +200,7 @@ export class DebugMCPServer {
         });
 
         // List breakpoints tool
-        this.mcpServer!.registerTool('list_breakpoints', {
+        server.registerTool('list_breakpoints', {
             description: 'View all currently set breakpoints across all files.',
         }, async () => {
             const result = await this.debuggingHandler.handleListBreakpoints();
@@ -203,7 +208,7 @@ export class DebugMCPServer {
         });
 
         // Get variables tool
-        this.mcpServer!.registerTool('get_variables_values', {
+        server.registerTool('get_variables_values', {
             description: 'Inspect all variable values at the current execution point. This is your window into program state - see what data looks like at runtime, verify assumptions, identify unexpected values, and understand why code behaves as it does.',
             inputSchema: {
                 scope: z.enum(['local', 'global', 'all']).optional().describe("Variable scope: 'local', 'global', or 'all'"),
@@ -214,7 +219,7 @@ export class DebugMCPServer {
         });
 
         // Evaluate expression tool
-        this.mcpServer!.registerTool('evaluate_expression', {
+        server.registerTool('evaluate_expression', {
             description: 'Powerful runtime expression evaluator: Test hypotheses, check computed values, call methods, or inspect object properties in the live debug context. Goes beyond simple variable inspection - evaluate any valid expression in the target language.',
             inputSchema: {
                 expression: z.string().describe('Expression to evaluate in the current programming language context'),
@@ -226,11 +231,11 @@ export class DebugMCPServer {
     }
 
     /**
-     * Setup MCP resources for documentation
+     * Register MCP resources on the given server instance for documentation
      */
-    private setupResources() {
+    private registerResources(server: McpServer) {
         // Add MCP resources for debugging documentation
-        this.mcpServer!.registerResource('Debugging Instructions Guide', 'debugmcp://docs/debug_instructions', {
+        server.registerResource('Debugging Instructions Guide', 'debugmcp://docs/debug_instructions', {
             description: 'Step-by-step instructions for debugging with DebugMCP',
             mimeType: 'text/markdown',
         }, async (uri: URL) => {
@@ -254,7 +259,7 @@ export class DebugMCPServer {
         };
 
         languages.forEach(language => {
-            this.mcpServer!.registerResource(
+            server.registerResource(
                 languageTitles[language],
                 `debugmcp://docs/troubleshooting/${language}`,
                 {
@@ -348,52 +353,40 @@ export class DebugMCPServer {
             app.use(express.json());
 
             // Streamable HTTP endpoint — handles MCP protocol messages
+            // Each request gets its own McpServer + Transport pair (stateless mode).
+            // This follows the SDK's recommended pattern for stateless servers and
+            // prevents concurrent requests from killing each other's connections.
             app.post('/mcp', async (req: any, res: any) => {
                 logger.info('New MCP request received');
-                
-                // Create a new transport for each request (stateless mode)
+
+                const server = this.createMcpServer();
                 const transport = new StreamableHTTPServerTransport({
                     sessionIdGenerator: undefined, // Stateless mode - no session management
                 });
 
-                // Clean up transport when response closes
+                // Clean up transport and server when response closes
                 res.on('close', () => {
                     transport.close();
+                    server.close();
                     logger.info('MCP transport closed');
                 });
 
-                // Use a mutex to serialize transport connections.
-                // This ensures that if multiple requests arrive nearly simultaneously,
-                // they wait for the previous close→connect cycle to complete
-                // instead of racing and causing "Already connected" errors.
-                const previousMutex = this.connectionMutex;
-                let releaseMutex: () => void;
-                this.connectionMutex = new Promise<void>(resolve => { releaseMutex = resolve; });
-
                 try {
-                    // Wait for any previous connection cycle to finish
-                    await previousMutex;
-
-                    // Close any existing transport connection before connecting a new one.
-                    // This prevents "Already connected to a transport" errors when a previous
-                    // long-running request is still holding the connection open.
-                    try {
-                        await this.mcpServer!.close();
-                    } catch (e) {
-                        // Ignore errors from closing - transport may already be closed
+                    await server.connect(transport);
+                    await transport.handleRequest(req, res, req.body);
+                } catch (error) {
+                    logger.error('Error handling MCP request', error);
+                    if (!res.headersSent) {
+                        res.status(500).json({
+                            jsonrpc: '2.0',
+                            error: {
+                                code: -32603,
+                                message: 'Internal server error',
+                            },
+                            id: null,
+                        });
                     }
-
-                    // Connect the MCP server to this transport
-                    await this.mcpServer!.connect(transport);
-                } finally {
-                    // Release the mutex so the next request can proceed
-                    releaseMutex!();
                 }
-                
-                // Handle the incoming request (this can be long-running for operations
-                // like continue_execution, but the mutex is already released so new
-                // requests can proceed to close→connect this transport if needed)
-                await transport.handleRequest(req, res, req.body);
             });
 
             // Legacy SSE endpoint for backward compatibility
@@ -426,10 +419,6 @@ export class DebugMCPServer {
      * Stop the MCP server
      */
     async stop() {
-        // Note: With stateless StreamableHTTPServerTransport, transports are closed per-request
-        // No need to track and close them manually
-        this.transports.clear();
-
         // Close the HTTP server
         if (this.httpServer) {
             await new Promise<void>((resolve) => {
