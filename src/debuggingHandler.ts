@@ -5,12 +5,13 @@ import { IDebugConfigurationManager } from './utils/debugConfigurationManager';
 import { DebugState } from './debugState';
 import { IDebuggingExecutor } from './debuggingExecutor';
 import { logger } from './utils/logger';
+import { resolveProcessByName } from './utils/processResolver';
 
 /**
  * Interface for debugging handler operations
  */
 export interface IDebuggingHandler {
-    handleStartDebugging(args: { fileFullPath: string; workingDirectory: string; testName?: string; configurationName?: string }): Promise<string>;
+    handleStartDebugging(args: { fileFullPath: string; workingDirectory: string; testName?: string; configurationName?: string; processName?: string; processId?: number }): Promise<string>;
     handleStopDebugging(): Promise<string>;
     handleStepOver(): Promise<string>;
     handleStepInto(): Promise<string>;
@@ -131,25 +132,46 @@ export class DebuggingHandler implements IDebuggingHandler {
     /**
      * Start a debugging session
      */
-    public async handleStartDebugging(args: { 
-        fileFullPath: string; 
+    public async handleStartDebugging(args: {
+        fileFullPath: string;
         workingDirectory: string;
         testName?: string;
         configurationName?: string;
+        processName?: string;
+        processId?: number;
     }): Promise<string> {
         return this.operationQueue.enqueue('start_debugging', async () => {
-            const { fileFullPath, workingDirectory, testName, configurationName } = args;
-            
-            try {            
+            const { fileFullPath, workingDirectory, testName, configurationName, processName, processId } = args;
+
+            try {
                 let selectedConfigName = configurationName ?? await this.configManager.promptForConfiguration(workingDirectory);
-                
+
                 // Get debug configuration from launch.json or create default
                 const debugConfig = await this.configManager.getDebugConfig(
-                    workingDirectory, 
-                    fileFullPath, 
+                    workingDirectory,
+                    fileFullPath,
                     selectedConfigName,
                     testName
                 );
+
+                // If processId or processName is provided, resolve PID and override config for attach mode
+                if (processId !== undefined || processName) {
+                    let resolvedPid: number;
+
+                    if (processId !== undefined) {
+                        // Direct PID takes precedence
+                        resolvedPid = processId;
+                        logger.info(`Using explicit processId: ${resolvedPid}`);
+                    } else {
+                        // Resolve process name to PID
+                        const processInfo = resolveProcessByName(processName!);
+                        resolvedPid = processInfo.pid;
+                    }
+
+                    debugConfig.request = 'attach';
+                    debugConfig.processId = String(resolvedPid);
+                    logger.info(`Configured attach mode with PID ${resolvedPid}`);
+                }
 
                 const started = await this.executor.startDebugging(workingDirectory, debugConfig);
                 if (started) {

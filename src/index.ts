@@ -8,3 +8,6 @@ export { DebuggingHandler, IDebuggingHandler } from './debuggingHandler';
 
 // Export agent configuration classes
 export { AgentConfigurationManager, AgentInfo, MCPServerConfig } from './utils/agentConfigurationManager';
+
+// Export process resolver
+export { resolveProcessByName, ProcessInfo } from './utils/processResolver';

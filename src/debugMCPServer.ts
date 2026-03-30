@@ -98,8 +98,18 @@ export class DebugMCPServer {
                     'Name of a specific debug configuration from launch.json to use. ' +
                     'Leave empty to be prompted to select a configuration interactively.'
                 ),
+                processName: z.string().optional().describe(
+                    'Name of the process to attach to (e.g. "node", "python", "java"). ' +
+                    'When provided, the debugger will resolve the name to a PID and attach automatically. ' +
+                    'If multiple processes match, an error with the list of matching processes is returned ' +
+                    'so you can retry with a more specific name or use processId instead.'
+                ),
+                processId: z.number().optional().describe(
+                    'Exact PID of the process to attach to. Use this when processName matches multiple ' +
+                    'processes and you need to specify the exact one. Takes precedence over processName.'
+                ),
             },
-        }, async (args: { fileFullPath: string; workingDirectory: string; testName?: string; configurationName?: string }) => {
+        }, async (args: { fileFullPath: string; workingDirectory: string; testName?: string; configurationName?: string; processName?: string; processId?: number }) => {
             const result = await this.debuggingHandler.handleStartDebugging(args);
             return { content: [{ type: 'text' as const, text: result }] };
         });
