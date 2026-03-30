@@ -45,14 +45,15 @@ AI Agent (MCP Client)
 Uses stateless HTTP POST requests for MCP communication. The express server exposes:
 - `POST /mcp` — Handles all MCP protocol messages (JSON-RPC over HTTP)
 
-Each request creates a new `StreamableHTTPServerTransport` instance in stateless mode, which is cleaned up when the response closes. This approach is simpler than session-based transports and works well with standard HTTP clients.
+Each request creates a per-request `McpServer` + `StreamableHTTPServerTransport` pair in stateless mode. Both are cleaned up when the response closes. This follows the SDK's recommended stateless pattern and ensures concurrent requests never interfere with each other. All per-request `McpServer` instances share the same `DebuggingHandler` (which serializes debug operations via its `OperationQueue`).
 
 ## Key Code Locations
 
 - Class definition: `src/debugMCPServer.ts`
-- Tool registration: `setupTools()` method (uses `McpServer.registerTool()`)
-- Resource registration: `setupResources()` method (uses `McpServer.registerResource()`)
-- Server startup: `start()` method (creates express app with SSE/message routes)
+- Per-request server factory: `createMcpServer()` method
+- Tool registration: `registerTools(server)` method (uses `McpServer.registerTool()`)
+- Resource registration: `registerResources(server)` method (uses `McpServer.registerResource()`)
+- HTTP server startup: `start()` method (creates express app with `/mcp` route)
 
 ## Exposed Tools
 

@@ -8,22 +8,25 @@ import { logger } from './utils/logger';
 import { resolveProcessByName } from './utils/processResolver';
 
 /**
- * Interface for debugging handler operations
+ * Interface for debugging handler operations.
+ * All methods accept an optional AbortSignal to support cancellation when
+ * the MCP transport closes (e.g. client timeout). This prevents disconnected
+ * operations from blocking the shared OperationQueue.
  */
 export interface IDebuggingHandler {
-    handleStartDebugging(args: { fileFullPath: string; workingDirectory: string; testName?: string; configurationName?: string; processName?: string; processId?: number }): Promise<string>;
-    handleStopDebugging(): Promise<string>;
-    handleStepOver(): Promise<string>;
-    handleStepInto(): Promise<string>;
-    handleStepOut(): Promise<string>;
-    handleContinue(): Promise<string>;
-    handleRestart(): Promise<string>;
-    handleAddBreakpoint(args: { fileFullPath: string; lineContent: string }): Promise<string>;
-    handleRemoveBreakpoint(args: { fileFullPath: string; line: number }): Promise<string>;
-    handleClearAllBreakpoints(): Promise<string>;
-    handleListBreakpoints(): Promise<string>;
-    handleGetVariables(args: { scope?: 'local' | 'global' | 'all' }): Promise<string>;
-    handleEvaluateExpression(args: { expression: string }): Promise<string>;
+    handleStartDebugging(args: { fileFullPath: string; workingDirectory: string; testName?: string; configurationName?: string; processName?: string; processId?: number }, signal?: AbortSignal): Promise<string>;
+    handleStopDebugging(signal?: AbortSignal): Promise<string>;
+    handleStepOver(signal?: AbortSignal): Promise<string>;
+    handleStepInto(signal?: AbortSignal): Promise<string>;
+    handleStepOut(signal?: AbortSignal): Promise<string>;
+    handleContinue(signal?: AbortSignal): Promise<string>;
+    handleRestart(signal?: AbortSignal): Promise<string>;
+    handleAddBreakpoint(args: { fileFullPath: string; lineContent: string }, signal?: AbortSignal): Promise<string>;
+    handleRemoveBreakpoint(args: { fileFullPath: string; line: number }, signal?: AbortSignal): Promise<string>;
+    handleClearAllBreakpoints(signal?: AbortSignal): Promise<string>;
+    handleListBreakpoints(signal?: AbortSignal): Promise<string>;
+    handleGetVariables(args: { scope?: 'local' | 'global' | 'all' }, signal?: AbortSignal): Promise<string>;
+    handleEvaluateExpression(args: { expression: string }, signal?: AbortSignal): Promise<string>;
 }
 
 /**
@@ -31,6 +34,11 @@ export interface IDebuggingHandler {
  * This prevents concurrent DAP requests from interfering with each other,
  * which is a common cause of "no response" issues when multiple requests
  * arrive nearly simultaneously.
+ *
+ * Supports AbortSignal: when a signal is aborted (e.g. client disconnected),
+ * the operation is removed from the queue if still waiting, or its result is
+ * discarded if already running. This prevents disconnected "zombie" operations
+ * from blocking subsequent requests.
  */
 class OperationQueue {
     private queue: Array<{
@@ -38,16 +46,42 @@ class OperationQueue {
         resolve: (value: any) => void;
         reject: (reason: any) => void;
         name: string;
+        signal?: AbortSignal;
     }> = [];
     private running = false;
 
     /**
      * Enqueue an operation. Returns a promise that resolves when the operation completes.
+     * If an AbortSignal is provided and aborted while the operation is still queued,
+     * the operation is removed from the queue and the promise is rejected immediately.
      */
-    async enqueue<T>(name: string, operation: () => Promise<T>): Promise<T> {
+    async enqueue<T>(name: string, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+        // Reject immediately if already aborted
+        if (signal?.aborted) {
+            logger.info(`[Queue] Operation ${name} already aborted before enqueue, skipping`);
+            return Promise.reject(new Error(`Operation ${name} was cancelled`));
+        }
+
         return new Promise<T>((resolve, reject) => {
-            this.queue.push({ operation, resolve, reject, name });
+            const entry = { operation, resolve, reject, name, signal };
+            this.queue.push(entry);
             logger.info(`[Queue] Enqueued operation: ${name} (queue depth: ${this.queue.length})`);
+
+            // If signal aborts while this entry is still waiting in the queue, remove it
+            if (signal) {
+                const onAbort = () => {
+                    const idx = this.queue.indexOf(entry);
+                    if (idx !== -1) {
+                        this.queue.splice(idx, 1);
+                        logger.info(`[Queue] Removed aborted operation from queue: ${name} (queue depth: ${this.queue.length})`);
+                        reject(new Error(`Operation ${name} was cancelled while queued`));
+                    }
+                    // If idx === -1, the operation is already running or finished;
+                    // the running operation checks the signal itself.
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+
             this.processNext();
         });
     }
@@ -57,7 +91,17 @@ class OperationQueue {
             return;
         }
         this.running = true;
-        const { operation, resolve, reject, name } = this.queue.shift()!;
+        const { operation, resolve, reject, name, signal } = this.queue.shift()!;
+
+        // Skip if already aborted while waiting
+        if (signal?.aborted) {
+            this.running = false;
+            logger.info(`[Queue] Skipping already-aborted operation: ${name}`);
+            reject(new Error(`Operation ${name} was cancelled while queued`));
+            this.processNext();
+            return;
+        }
+
         logger.info(`[Queue] Starting operation: ${name} (remaining: ${this.queue.length})`);
         try {
             const result = await operation();
@@ -108,13 +152,42 @@ export class DebuggingHandler implements IDebuggingHandler {
     }
 
     /**
+     * Helper: create an abort-aware delay that rejects if the signal fires.
+     */
+    private abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+        if (signal?.aborted) {
+            return Promise.reject(new Error('Operation was cancelled'));
+        }
+        return new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, ms);
+            if (signal) {
+                const onAbort = () => {
+                    clearTimeout(timer);
+                    reject(new Error('Operation was cancelled'));
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+        });
+    }
+
+    /**
+     * Helper: throw if the signal has been aborted.
+     */
+    private checkAborted(signal?: AbortSignal): void {
+        if (signal?.aborted) {
+            throw new Error('Operation was cancelled');
+        }
+    }
+
+    /**
      * Helper: execute an async operation with automatic retries.
      * Used for read operations (get_variables, evaluate_expression) that may fail
      * transiently when the debugger state hasn't fully settled.
      */
-    private async withRetry<T>(operationName: string, operation: () => Promise<T>): Promise<T> {
+    private async withRetry<T>(operationName: string, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
         let lastError: Error | undefined;
         for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+            this.checkAborted(signal);
             try {
                 return await operation();
             } catch (error) {
@@ -122,7 +195,7 @@ export class DebuggingHandler implements IDebuggingHandler {
                 if (attempt < this.maxRetries) {
                     const delay = this.retryDelayMs * Math.pow(2, attempt); // exponential: 500, 1000, 2000
                     logger.info(`[Retry] ${operationName} failed (attempt ${attempt + 1}/${this.maxRetries + 1}), retrying in ${delay}ms: ${lastError.message}`);
-                    await new Promise(resolve => setTimeout(resolve, delay));
+                    await this.abortableDelay(delay, signal);
                 }
             }
         }
@@ -139,7 +212,7 @@ export class DebuggingHandler implements IDebuggingHandler {
         configurationName?: string;
         processName?: string;
         processId?: number;
-    }): Promise<string> {
+    }, signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('start_debugging', async () => {
             const { fileFullPath, workingDirectory, testName, configurationName, processName, processId } = args;
 
@@ -176,12 +249,14 @@ export class DebuggingHandler implements IDebuggingHandler {
                 const started = await this.executor.startDebugging(workingDirectory, debugConfig);
                 if (started) {
                     // Wait for debug session to become active using exponential backoff
-                    const sessionActive = await this.waitForActiveDebugSession();
+                    const sessionActive = await this.waitForActiveDebugSession(signal);
                     
                     if (!sessionActive) {
                         throw new Error('Debug session started but failed to become active within timeout period');
                     }
-                    
+
+                    this.checkAborted(signal);
+
                     // return also the current state
                     const configInfo = selectedConfigName ? ` using configuration '${selectedConfigName}'` : ' with default configuration';
                     const testInfo = testName ? ` (test: ${testName})` : '';
@@ -193,13 +268,13 @@ export class DebuggingHandler implements IDebuggingHandler {
             } catch (error) {
                 throw new Error(`Error starting debug session: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * Stop the current debugging session
      */
-    public async handleStopDebugging(): Promise<string> {
+    public async handleStopDebugging(signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('stop_debugging', async () => {
             try {
                 if (!(await this.executor.hasActiveSession())) {
@@ -213,13 +288,13 @@ export class DebuggingHandler implements IDebuggingHandler {
             } catch (error) {
                 throw new Error(`Error stopping debug session: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * Clear all breakpoints
      */
-    public async handleClearAllBreakpoints(): Promise<string> {
+    public async handleClearAllBreakpoints(signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('clear_all_breakpoints', async () => {
             try {
                 const breakpointCount = this.executor.getBreakpoints().length;
@@ -233,13 +308,13 @@ export class DebuggingHandler implements IDebuggingHandler {
             } catch (error) {
                 throw new Error(`Error clearing breakpoints: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * Execute step over command(s)
      */
-    public async handleStepOver(args?: { steps?: number }): Promise<string> {
+    public async handleStepOver(signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('step_over', async () => {
             try {
                 if (!(await this.executor.hasActiveSession())) {
@@ -250,21 +325,21 @@ export class DebuggingHandler implements IDebuggingHandler {
                 const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
 
                 await this.executor.stepOver();
-                
+
                 // Wait for debugger state to change
-                const afterState = await this.waitForStateChange(beforeState);
+                const afterState = await this.waitForStateChange(beforeState, signal);
 
                 return afterState.toString();
             } catch (error) {
                 throw new Error(`Error executing step over: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * Execute step into command
      */
-    public async handleStepInto(): Promise<string> {
+    public async handleStepInto(signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('step_into', async () => {
             try {
                 if (!(await this.executor.hasActiveSession())) {
@@ -275,21 +350,21 @@ export class DebuggingHandler implements IDebuggingHandler {
                 const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
 
                 await this.executor.stepInto();
-                
+
                 // Wait for debugger state to change
-                const afterState = await this.waitForStateChange(beforeState);
-                
+                const afterState = await this.waitForStateChange(beforeState, signal);
+
                 return afterState.toString();
             } catch (error) {
                 throw new Error(`Error executing step into: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * Execute step out command
      */
-    public async handleStepOut(): Promise<string> {
+    public async handleStepOut(signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('step_out', async () => {
             try {
                 if (!(await this.executor.hasActiveSession())) {
@@ -300,21 +375,21 @@ export class DebuggingHandler implements IDebuggingHandler {
                 const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
 
                 await this.executor.stepOut();
-                
+
                 // Wait for debugger state to change
-                const afterState = await this.waitForStateChange(beforeState);
-                
+                const afterState = await this.waitForStateChange(beforeState, signal);
+
                 return afterState.toString();
             } catch (error) {
                 throw new Error(`Error executing step out: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * Continue execution
      */
-    public async handleContinue(): Promise<string> {
+    public async handleContinue(signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('continue_execution', async () => {
             try {
                 if (!(await this.executor.hasActiveSession())) {
@@ -325,21 +400,21 @@ export class DebuggingHandler implements IDebuggingHandler {
                 const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
 
                 await this.executor.continue();
-                
+
                 // Wait for debugger state to change
-                const afterState = await this.waitForStateChange(beforeState);
-                
+                const afterState = await this.waitForStateChange(beforeState, signal);
+
                 return afterState.toString();
             } catch (error) {
                 throw new Error(`Error executing continue: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * Restart the debugging session
      */
-    public async handleRestart(): Promise<string> {
+    public async handleRestart(signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('restart_debugging', async () => {
             try {
                 if (!(await this.executor.hasActiveSession())) {
@@ -347,21 +422,21 @@ export class DebuggingHandler implements IDebuggingHandler {
                 }
 
                 await this.executor.restart();
-                
+
                 // Wait for debugger to restart
-                await new Promise(resolve => setTimeout(resolve, this.executionDelay));
+                await this.abortableDelay(this.executionDelay, signal);
 
                 return 'Debug session restarted successfully';
             } catch (error) {
                 throw new Error(`Error restarting debug session: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * Add a breakpoint at specified location
      */
-    public async handleAddBreakpoint(args: { fileFullPath: string; lineContent: string }): Promise<string> {
+    public async handleAddBreakpoint(args: { fileFullPath: string; lineContent: string }, signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('add_breakpoint', async () => {
             const { fileFullPath, lineContent } = args;
             
@@ -398,13 +473,13 @@ export class DebuggingHandler implements IDebuggingHandler {
             } catch (error) {
                 throw new Error(`Error adding breakpoint: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * Remove a breakpoint from specified location
      */
-    public async handleRemoveBreakpoint(args: { fileFullPath: string; line: number }): Promise<string> {
+    public async handleRemoveBreakpoint(args: { fileFullPath: string; line: number }, signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('remove_breakpoint', async () => {
             const { fileFullPath, line } = args;
             
@@ -430,13 +505,13 @@ export class DebuggingHandler implements IDebuggingHandler {
             } catch (error) {
                 throw new Error(`Error removing breakpoint: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
      * List all active breakpoints
      */
-    public async handleListBreakpoints(): Promise<string> {
+    public async handleListBreakpoints(signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('list_breakpoints', async () => {
             try {
                 const breakpoints = this.executor.getBreakpoints();
@@ -460,7 +535,7 @@ export class DebuggingHandler implements IDebuggingHandler {
             } catch (error) {
                 throw new Error(`Error listing breakpoints: ${error}`);
             }
-        });
+        }, signal);
     }
 
     /**
@@ -468,10 +543,10 @@ export class DebuggingHandler implements IDebuggingHandler {
      * Includes automatic retry logic since the debugger may not have fully settled
      * after a step/continue operation, especially when requests arrive rapidly.
      */
-    public async handleGetVariables(args: { scope?: 'local' | 'global' | 'all' }): Promise<string> {
+    public async handleGetVariables(args: { scope?: 'local' | 'global' | 'all' }, signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('get_variables', async () => {
             const { scope = 'all' } = args;
-            
+
             return this.withRetry('get_variables', async () => {
                 if (!(await this.executor.hasActiveSession())) {
                     throw new Error('Debug session is not ready. Start debugging first and ensure execution is paused.');
@@ -511,18 +586,18 @@ export class DebuggingHandler implements IDebuggingHandler {
                 }
 
                 return variablesInfo;
-            });
-        });
+            }, signal);
+        }, signal);
     }
 
     /**
      * Evaluate an expression in current debug context.
      * Includes automatic retry logic since the debugger may not have fully settled.
      */
-    public async handleEvaluateExpression(args: { expression: string }): Promise<string> {
+    public async handleEvaluateExpression(args: { expression: string }, signal?: AbortSignal): Promise<string> {
         return this.operationQueue.enqueue('evaluate_expression', async () => {
             const { expression } = args;
-            
+
             return this.withRetry('evaluate_expression', async () => {
                 if (!(await this.executor.hasActiveSession())) {
                     throw new Error('Debug session is not ready. Start debugging first and ensure execution is paused.');
@@ -546,8 +621,8 @@ export class DebuggingHandler implements IDebuggingHandler {
                 } else {
                     throw new Error('Failed to evaluate expression');
                 }
-            });
-        });
+            }, signal);
+        }, signal);
     }
 
     /**
@@ -567,69 +642,73 @@ export class DebuggingHandler implements IDebuggingHandler {
     /**
      * Wait for debug session to become active using exponential backoff starting from 1 second
      */
-    private async waitForActiveDebugSession(): Promise<boolean> {
+    private async waitForActiveDebugSession(signal?: AbortSignal): Promise<boolean> {
         const baseDelay = 1000; // Start with 1 second
         const maxDelay = 10000; // Cap at 10 seconds
-        
+
         const startTime = Date.now();
         let attempt = 0;
-        
+
         while (Date.now() - startTime < this.timeoutInSeconds * 1000) {
+            this.checkAborted(signal);
+
             if (await this.executor.hasActiveSession()) {
                 logger.info('Debug session is now active!');
                 return true;
             }
-            
+
             logger.info(`[Attempt ${attempt + 1}] Waiting for debug session to become active...`);
 
             // Calculate delay using exponential backoff with jitter
             const delay = Math.min(baseDelay * Math.pow(2, attempt), maxDelay);
             const jitteredDelay = delay + Math.random() * 200; // Add up to 200ms jitter
-            
-            await new Promise(resolve => setTimeout(resolve, jitteredDelay));
+
+            await this.abortableDelay(jitteredDelay, signal);
             attempt++;
         }
-        
+
         return false; // Timeout reached
     }
 
     /**
      * Wait for debugger state to change from the initial state using exponential backoff
      */
-    private async waitForStateChange(beforeState: DebugState): Promise<DebugState> {
+    private async waitForStateChange(beforeState: DebugState, signal?: AbortSignal): Promise<DebugState> {
         const baseDelay = 1000; // Start with 1 second
         const maxDelay = 1000; // Cap at 1 second
         const startTime = Date.now();
         let attempt = 0;
-        
+
         // Add initial delay to allow debugger to update its state
         // This prevents reading stale state immediately after executing a debug command
         // The delay is configurable via debugmcp.stateUpdateDelayMs setting
         const stateUpdateDelay = this.getStateUpdateDelay();
-        await new Promise(resolve => setTimeout(resolve, stateUpdateDelay));
-                
+        await this.abortableDelay(stateUpdateDelay, signal);
+
         while (Date.now() - startTime < this.timeoutInSeconds * 1000) {
+            this.checkAborted(signal);
+
             const currentState = await this.executor.getCurrentDebugState(this.numNextLines);
-            
+
             if (this.hasStateChanged(beforeState, currentState)) {
                 return currentState;
             }
-            
+
             // If session ended, return immediately
             if (!currentState.sessionActive) {
                 return currentState;
             }
-            
+
             logger.info(`[Attempt ${attempt + 1}] Waiting for debugger state to change...`);
 
             // Calculate delay using exponential backoff with jitter (same as waitForActiveDebugSession)
             const delay = Math.min(baseDelay * Math.pow(2, attempt), maxDelay);
             const jitteredDelay = delay + Math.random() * 200; // Add up to 200ms jitter
 
-            await new Promise(resolve => setTimeout(resolve, jitteredDelay));
+            await this.abortableDelay(jitteredDelay, signal);
             attempt++;
         }
-        
+
         // If we timeout, return the current state (might be unchanged)
         logger.info('State change detection timed out, returning current state');
         return await this.executor.getCurrentDebugState(this.numNextLines);

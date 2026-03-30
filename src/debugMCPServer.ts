@@ -30,6 +30,7 @@ export class DebugMCPServer {
     private port: number;
     private initialized: boolean = false;
     private debuggingHandler: IDebuggingHandler;
+    private requestCounter: number = 0;
 
     constructor(port: number, timeoutInSeconds: number) {
         // Initialize the debugging components with dependency injection
@@ -48,6 +49,21 @@ export class DebugMCPServer {
         }
 
         this.initialized = true;
+    }
+
+    /**
+     * Extract the tool name from a JSON-RPC request body for logging purposes.
+     */
+    private extractToolName(body: any): string {
+        try {
+            const msg = Array.isArray(body) ? body[0] : body;
+            if (msg?.method === 'tools/call') {
+                return msg.params?.name ?? 'unknown_tool';
+            }
+            return msg?.method ?? 'unknown_method';
+        } catch {
+            return 'parse_error';
+        }
     }
 
     /**
@@ -114,56 +130,56 @@ export class DebugMCPServer {
                     'processes and you need to specify the exact one. Takes precedence over processName.'
                 ),
             },
-        }, async (args: { fileFullPath: string; workingDirectory: string; testName?: string; configurationName?: string; processName?: string; processId?: number }) => {
-            const result = await this.debuggingHandler.handleStartDebugging(args);
+        }, async (args: { fileFullPath: string; workingDirectory: string; testName?: string; configurationName?: string; processName?: string; processId?: number }, extra) => {
+            const result = await this.debuggingHandler.handleStartDebugging(args, extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
         // Stop debugging tool
         server.registerTool('stop_debugging', {
             description: 'Stop the current debug session',
-        }, async () => {
-            const result = await this.debuggingHandler.handleStopDebugging();
+        }, async (extra) => {
+            const result = await this.debuggingHandler.handleStopDebugging(extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
         // Step over tool
         server.registerTool('step_over', {
             description: 'Execute the current line of code without diving into it.',
-        }, async () => {
-            const result = await this.debuggingHandler.handleStepOver();
+        }, async (extra) => {
+            const result = await this.debuggingHandler.handleStepOver(extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
         // Step into tool
         server.registerTool('step_into', {
             description: 'Dive into the current line of code.',
-        }, async () => {
-            const result = await this.debuggingHandler.handleStepInto();
+        }, async (extra) => {
+            const result = await this.debuggingHandler.handleStepInto(extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
         // Step out tool
         server.registerTool('step_out', {
             description: 'Step out of the current function',
-        }, async () => {
-            const result = await this.debuggingHandler.handleStepOut();
+        }, async (extra) => {
+            const result = await this.debuggingHandler.handleStepOut(extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
         // Continue execution tool
         server.registerTool('continue_execution', {
             description: 'Resume program execution until the next breakpoint is hit or the program completes.',
-        }, async () => {
-            const result = await this.debuggingHandler.handleContinue();
+        }, async (extra) => {
+            const result = await this.debuggingHandler.handleContinue(extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
         // Restart debugging tool
         server.registerTool('restart_debugging', {
             description: 'Restart the debug session from the beginning with the same configuration.',
-        }, async () => {
-            const result = await this.debuggingHandler.handleRestart();
+        }, async (extra) => {
+            const result = await this.debuggingHandler.handleRestart(extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
@@ -174,8 +190,8 @@ export class DebugMCPServer {
                 fileFullPath: z.string().describe('Full path to the file'),
                 lineContent: z.string().describe('Line content'),
             },
-        }, async (args: { fileFullPath: string; lineContent: string }) => {
-            const result = await this.debuggingHandler.handleAddBreakpoint(args);
+        }, async (args: { fileFullPath: string; lineContent: string }, extra) => {
+            const result = await this.debuggingHandler.handleAddBreakpoint(args, extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
@@ -186,24 +202,24 @@ export class DebugMCPServer {
                 fileFullPath: z.string().describe('Full path to the file'),
                 line: z.number().describe('Line number (1-based)'),
             },
-        }, async (args: { fileFullPath: string; line: number }) => {
-            const result = await this.debuggingHandler.handleRemoveBreakpoint(args);
+        }, async (args: { fileFullPath: string; line: number }, extra) => {
+            const result = await this.debuggingHandler.handleRemoveBreakpoint(args, extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
         // Clear all breakpoints tool
         server.registerTool('clear_all_breakpoints', {
             description: 'Clear all breakpoints at once. Use this after verifying the root cause to clean up before moving on to the next task.',
-        }, async () => {
-            const result = await this.debuggingHandler.handleClearAllBreakpoints();
+        }, async (extra) => {
+            const result = await this.debuggingHandler.handleClearAllBreakpoints(extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
         // List breakpoints tool
         server.registerTool('list_breakpoints', {
             description: 'View all currently set breakpoints across all files.',
-        }, async () => {
-            const result = await this.debuggingHandler.handleListBreakpoints();
+        }, async (extra) => {
+            const result = await this.debuggingHandler.handleListBreakpoints(extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
@@ -213,8 +229,8 @@ export class DebugMCPServer {
             inputSchema: {
                 scope: z.enum(['local', 'global', 'all']).optional().describe("Variable scope: 'local', 'global', or 'all'"),
             },
-        }, async (args: { scope?: 'local' | 'global' | 'all' }) => {
-            const result = await this.debuggingHandler.handleGetVariables(args);
+        }, async (args: { scope?: 'local' | 'global' | 'all' }, extra) => {
+            const result = await this.debuggingHandler.handleGetVariables(args, extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
@@ -224,8 +240,8 @@ export class DebugMCPServer {
             inputSchema: {
                 expression: z.string().describe('Expression to evaluate in the current programming language context'),
             },
-        }, async (args: { expression: string }) => {
-            const result = await this.debuggingHandler.handleEvaluateExpression(args);
+        }, async (args: { expression: string }, extra) => {
+            const result = await this.debuggingHandler.handleEvaluateExpression(args, extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
     }
@@ -357,7 +373,9 @@ export class DebugMCPServer {
             // This follows the SDK's recommended pattern for stateless servers and
             // prevents concurrent requests from killing each other's connections.
             app.post('/mcp', async (req: any, res: any) => {
-                logger.info('New MCP request received');
+                const requestId = ++this.requestCounter;
+                const toolName = this.extractToolName(req.body);
+                logger.info(`[Req#${requestId}] New MCP request received (${toolName})`);
 
                 const server = this.createMcpServer();
                 const transport = new StreamableHTTPServerTransport({
@@ -366,16 +384,18 @@ export class DebugMCPServer {
 
                 // Clean up transport and server when response closes
                 res.on('close', () => {
+                    const finished = res.writableFinished;
                     transport.close();
                     server.close();
-                    logger.info('MCP transport closed');
+                    logger.info(`[Req#${requestId}] MCP transport closed (${toolName}, writableFinished=${finished})`);
                 });
 
                 try {
                     await server.connect(transport);
                     await transport.handleRequest(req, res, req.body);
+                    logger.info(`[Req#${requestId}] handleRequest returned (${toolName})`);
                 } catch (error) {
-                    logger.error('Error handling MCP request', error);
+                    logger.error(`[Req#${requestId}] Error handling MCP request (${toolName})`, error);
                     if (!res.headersSent) {
                         res.status(500).json({
                             jsonrpc: '2.0',
