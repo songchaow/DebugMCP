@@ -2,6 +2,7 @@
 
 import * as vscode from 'vscode';
 import { DebugState, StackFrame } from './debugState';
+import { logger } from './utils/logger';
 
 /**
  * Interface for debugging execution operations
@@ -23,12 +24,75 @@ export interface IDebuggingExecutor {
     clearAllBreakpoints(): void;
     hasActiveSession(): Promise<boolean>;
     getActiveSession(): vscode.DebugSession | undefined;
+
+    /**
+     * Returns the total number of DAP `stopped` events observed on the given
+     * session (or the currently-active session when none is supplied) since the
+     * session was created. This is the authoritative signal that the debuggee
+     * has (re-)paused — it is incremented even when the debugger re-hits the
+     * same breakpoint on the same line after a `continue`/`step*`, which the
+     * location-based state comparison cannot distinguish from "still paused".
+     */
+    getStopEventCount(session?: vscode.DebugSession): number;
 }
 
 /**
- * Responsible for executing VS Code debugging commands and managing debug sessions
+ * Responsible for executing VS Code debugging commands and managing debug sessions.
+ *
+ * Installs a DebugAdapterTrackerFactory on construction so that we can observe
+ * DAP `stopped` / `continued` events directly. These events are the only
+ * unambiguous signal that the debuggee has transitioned between running and
+ * paused, which `DebuggingHandler` relies on to break out of `waitForStateChange`
+ * when the program re-pauses on the *same* line as before (e.g. a breakpoint
+ * that fires every frame in a render loop).
  */
 export class DebuggingExecutor implements IDebuggingExecutor {
+    /** Count of DAP `stopped` events per session id. */
+    private readonly stopEventCounts = new Map<string, number>();
+    /** Disposables created during construction — kept for completeness. */
+    private readonly disposables: vscode.Disposable[] = [];
+
+    constructor() {
+        // Register a DAP tracker factory so we can count `stopped` events.
+        // '*' matches every debug adapter type (python, node, lldb, coreclr, ...).
+        const trackerFactory: vscode.DebugAdapterTrackerFactory = {
+            createDebugAdapterTracker: (session: vscode.DebugSession) => {
+                this.stopEventCounts.set(session.id, 0);
+                return {
+                    onDidSendMessage: (message: any) => {
+                        // Only DAP events from the adapter to VS Code are relevant here.
+                        if (message && message.type === 'event' && message.event === 'stopped') {
+                            const prev = this.stopEventCounts.get(session.id) ?? 0;
+                            this.stopEventCounts.set(session.id, prev + 1);
+                            logger.info(`[DAP] stopped event on session ${session.id} (count=${prev + 1}, reason=${message.body?.reason ?? 'unknown'})`);
+                        }
+                    },
+                    onExit: () => {
+                        this.stopEventCounts.delete(session.id);
+                    },
+                    onError: (err: Error) => {
+                        logger.info(`[DAP] tracker error on session ${session.id}: ${err.message}`);
+                    },
+                };
+            },
+        };
+
+        this.disposables.push(vscode.debug.registerDebugAdapterTrackerFactory('*', trackerFactory));
+
+        // Belt-and-braces: drop the counter when the session terminates, in
+        // case onExit on the tracker is not invoked (varies by adapter).
+        this.disposables.push(vscode.debug.onDidTerminateDebugSession((session) => {
+            this.stopEventCounts.delete(session.id);
+        }));
+    }
+
+    public getStopEventCount(session?: vscode.DebugSession): number {
+        const target = session ?? vscode.debug.activeDebugSession;
+        if (!target) {
+            return 0;
+        }
+        return this.stopEventCounts.get(target.id) ?? 0;
+    }
 
     /**
      * Start a debugging session

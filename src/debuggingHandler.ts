@@ -321,13 +321,17 @@ export class DebuggingHandler implements IDebuggingHandler {
                     throw new Error('Debug session is not ready. Please wait for initialization to complete.');
                 }
 
-                // Get the state before executing the command
+                // Get the state before executing the command.
+                // Snapshot the DAP stop-event count BEFORE issuing the command so
+                // we can detect a re-pause even when the new pause location is
+                // identical to the old one (e.g. a breakpoint hit every frame).
                 const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
+                const beforeStopCount = this.executor.getStopEventCount();
 
                 await this.executor.stepOver();
 
                 // Wait for debugger state to change
-                const afterState = await this.waitForStateChange(beforeState, signal);
+                const afterState = await this.waitForStateChange(beforeState, signal, beforeStopCount);
 
                 return afterState.toString();
             } catch (error) {
@@ -348,11 +352,12 @@ export class DebuggingHandler implements IDebuggingHandler {
 
                 // Get the state before executing the command
                 const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
+                const beforeStopCount = this.executor.getStopEventCount();
 
                 await this.executor.stepInto();
 
                 // Wait for debugger state to change
-                const afterState = await this.waitForStateChange(beforeState, signal);
+                const afterState = await this.waitForStateChange(beforeState, signal, beforeStopCount);
 
                 return afterState.toString();
             } catch (error) {
@@ -373,11 +378,12 @@ export class DebuggingHandler implements IDebuggingHandler {
 
                 // Get the state before executing the command
                 const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
+                const beforeStopCount = this.executor.getStopEventCount();
 
                 await this.executor.stepOut();
 
                 // Wait for debugger state to change
-                const afterState = await this.waitForStateChange(beforeState, signal);
+                const afterState = await this.waitForStateChange(beforeState, signal, beforeStopCount);
 
                 return afterState.toString();
             } catch (error) {
@@ -396,13 +402,19 @@ export class DebuggingHandler implements IDebuggingHandler {
                     throw new Error('Debug session is not ready. Please wait for initialization to complete.');
                 }
 
-                // Get the state before executing the command
+                // Get the state before executing the command.
+                // Snapshot the DAP stop-event count BEFORE issuing continue so
+                // we can detect a re-pause even when the new pause location is
+                // identical to the old one (e.g. a breakpoint hit every frame,
+                // which previously caused continue_execution to hang until the
+                // operation timeout).
                 const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
+                const beforeStopCount = this.executor.getStopEventCount();
 
                 await this.executor.continue();
 
                 // Wait for debugger state to change
-                const afterState = await this.waitForStateChange(beforeState, signal);
+                const afterState = await this.waitForStateChange(beforeState, signal, beforeStopCount);
 
                 return afterState.toString();
             } catch (error) {
@@ -671,9 +683,21 @@ export class DebuggingHandler implements IDebuggingHandler {
     }
 
     /**
-     * Wait for debugger state to change from the initial state using exponential backoff
+     * Wait for debugger state to change from the initial state using exponential backoff.
+     *
+     * State change is detected via either:
+     *   1. A DAP `stopped` event observed since the command was issued
+     *      (`beforeStopCount`). This is the ONLY reliable signal when the
+     *      debugger re-pauses at the exact same location (e.g. a breakpoint
+     *      inside a render loop hit every frame) — the location-based
+     *      comparison in `hasStateChanged()` cannot distinguish that case
+     *      from "never resumed", and previously caused `continue_execution`
+     *      to poll until the operation timeout.
+     *   2. Location/frame fields moving (`hasStateChanged`). Kept as a
+     *      fallback because `stepOver` etc. may not always produce a fresh
+     *      `stopped` event that we observe in time on every adapter.
      */
-    private async waitForStateChange(beforeState: DebugState, signal?: AbortSignal): Promise<DebugState> {
+    private async waitForStateChange(beforeState: DebugState, signal?: AbortSignal, beforeStopCount?: number): Promise<DebugState> {
         const baseDelay = 1000; // Start with 1 second
         const maxDelay = 1000; // Cap at 1 second
         const startTime = Date.now();
@@ -687,6 +711,19 @@ export class DebuggingHandler implements IDebuggingHandler {
 
         while (Date.now() - startTime < this.timeoutInSeconds * 1000) {
             this.checkAborted(signal);
+
+            // Authoritative re-pause signal: DAP `stopped` event count went up.
+            // Check this BEFORE reading location info so we don't get tripped up
+            // by the transient "activeStackItem is momentarily null while
+            // debugger is between stops" window that the location comparison
+            // explicitly ignores.
+            if (beforeStopCount !== undefined) {
+                const currentStopCount = this.executor.getStopEventCount();
+                if (currentStopCount > beforeStopCount) {
+                    logger.info(`[StateChange] Detected DAP stopped event (stopCount ${beforeStopCount} -> ${currentStopCount}), re-pause confirmed.`);
+                    return await this.executor.getCurrentDebugState(this.numNextLines);
+                }
+            }
 
             const currentState = await this.executor.getCurrentDebugState(this.numNextLines);
 
