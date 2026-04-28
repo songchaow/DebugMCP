@@ -46,7 +46,8 @@ DebugMCP is an MCP server that gives AI coding agents full control over the VS C
 | **step_over** | Execute the next line (step over function calls) | None |
 | **step_into** | Step into function calls | None |
 | **step_out** | Step out of the current function | None |
-| **continue_execution** | Continue until next breakpoint | None |
+| **continue_execution** | Resume execution and report whether it paused again, is still running, or has already completed | None |
+| **get_debug_state** | Read the latest debugger state without changing execution | None |
 | **restart_debugging** | Restart the current debug session | None |
 | **add_breakpoint** | Add a breakpoint at a specific line | `fileFullPath` (required)<br>`lineContent` (required) |
 | **remove_breakpoint** | Remove a breakpoint from a specific line | `fileFullPath` (required)<br>`line` (required) |
@@ -56,6 +57,8 @@ DebugMCP is an MCP server that gives AI coding agents full control over the VS C
 | **evaluate_expression** | Evaluate an expression in debug context | `expression` (required) |
 
 > **Note:** The `get_debug_instructions` tool is particularly useful for AI clients like GitHub Copilot that don't support MCP resources. It provides the same debugging guide content that is also available as an MCP resource.
+>
+> **Continue semantics:** `continue_execution` uses a short observation window to avoid ambiguous client-side timeouts. If it reports that execution is still running, call `get_debug_state` to poll until the debugger pauses again or terminates.
 
 ### 🎯 Debugging Best Practices
 

@@ -7,6 +7,17 @@ import { IDebuggingExecutor } from './debuggingExecutor';
 import { logger } from './utils/logger';
 import { resolveProcessByName } from './utils/processResolver';
 
+const CONTINUE_OBSERVATION_WINDOW_MS = 1500;
+const CONTINUE_POLL_INTERVAL_MS = 100;
+
+type ContinueCompletionReason = 'paused' | 'running' | 'terminated' | 'unknown';
+
+interface ContinueResultPayload {
+    status: ContinueCompletionReason;
+    message: string;
+    state: ReturnType<DebugState['toJSON']>;
+}
+
 /**
  * Interface for debugging handler operations.
  * All methods accept an optional AbortSignal to support cancellation when
@@ -27,6 +38,7 @@ export interface IDebuggingHandler {
     handleListBreakpoints(signal?: AbortSignal): Promise<string>;
     handleGetVariables(args: { scope?: 'local' | 'global' | 'all' }, signal?: AbortSignal): Promise<string>;
     handleEvaluateExpression(args: { expression: string }, signal?: AbortSignal): Promise<string>;
+    handleGetDebugState(signal?: AbortSignal): Promise<string>;
 }
 
 /**
@@ -410,16 +422,32 @@ export class DebuggingHandler implements IDebuggingHandler {
                 // operation timeout).
                 const beforeState = await this.executor.getCurrentDebugState(this.numNextLines);
                 const beforeStopCount = this.executor.getStopEventCount();
+                const beforeContinuedCount = this.executor.getContinuedEventCount();
 
                 await this.executor.continue();
 
-                // Wait for debugger state to change
-                const afterState = await this.waitForStateChange(beforeState, signal, beforeStopCount);
+                const continueResult = await this.waitForContinueOutcome(
+                    beforeState,
+                    signal,
+                    beforeStopCount,
+                    beforeContinuedCount
+                );
 
-                return afterState.toString();
+                return JSON.stringify(continueResult, null, 2);
             } catch (error) {
                 throw new Error(`Error executing continue: ${error}`);
             }
+        }, signal);
+    }
+
+    /**
+     * Get the latest debugger state without mutating execution.
+     */
+    public async handleGetDebugState(signal?: AbortSignal): Promise<string> {
+        return this.operationQueue.enqueue('get_debug_state', async () => {
+            this.checkAborted(signal);
+            const state = await this.executor.getCurrentDebugState(this.numNextLines);
+            return state.toString();
         }, signal);
     }
 
@@ -749,6 +777,105 @@ export class DebuggingHandler implements IDebuggingHandler {
         // If we timeout, return the current state (might be unchanged)
         logger.info('State change detection timed out, returning current state');
         return await this.executor.getCurrentDebugState(this.numNextLines);
+    }
+
+    /**
+     * Observe the immediate result of a continue request without blocking until
+     * the next future breakpoint forever. This avoids ambiguous client-side
+     * request timeouts for programs that simply keep running.
+     */
+    private async waitForContinueOutcome(
+        beforeState: DebugState,
+        signal: AbortSignal | undefined,
+        beforeStopCount: number,
+        beforeContinuedCount: number
+    ): Promise<ContinueResultPayload> {
+        const stateUpdateDelay = this.getStateUpdateDelay();
+        const deadline = Date.now() + CONTINUE_OBSERVATION_WINDOW_MS;
+
+        await this.abortableDelay(stateUpdateDelay, signal);
+
+        while (Date.now() < deadline) {
+            this.checkAborted(signal);
+
+            const currentStopCount = this.executor.getStopEventCount();
+            if (currentStopCount > beforeStopCount) {
+                const pausedState = await this.executor.getCurrentDebugState(this.numNextLines);
+                logger.info(`[Continue] Re-pause detected via stopped event (${beforeStopCount} -> ${currentStopCount})`);
+                return this.formatContinueResult(
+                    'paused',
+                    'Execution resumed and paused again at a breakpoint or stop point.',
+                    pausedState
+                );
+            }
+
+            const currentState = await this.executor.getCurrentDebugState(this.numNextLines);
+            if (!currentState.sessionActive) {
+                return this.formatContinueResult(
+                    'terminated',
+                    'Execution resumed and the debug session finished.',
+                    currentState
+                );
+            }
+
+            if (this.hasStateChanged(beforeState, currentState)) {
+                return this.formatContinueResult(
+                    'paused',
+                    'Execution resumed and paused at a different location.',
+                    currentState
+                );
+            }
+
+            const currentContinuedCount = this.executor.getContinuedEventCount();
+            if (currentContinuedCount > beforeContinuedCount && currentState.getExecutionState() === 'running') {
+                return this.formatContinueResult(
+                    'running',
+                    'Execution resumed successfully and is still running. Use get_debug_state to poll until it pauses again or terminates.',
+                    currentState
+                );
+            }
+
+            await this.abortableDelay(CONTINUE_POLL_INTERVAL_MS, signal);
+        }
+
+        const finalState = await this.executor.getCurrentDebugState(this.numNextLines);
+        if (!finalState.sessionActive) {
+            return this.formatContinueResult(
+                'terminated',
+                'Execution resumed and the debug session finished.',
+                finalState
+            );
+        }
+
+        if (this.executor.getStopEventCount() > beforeStopCount || this.hasStateChanged(beforeState, finalState)) {
+            return this.formatContinueResult(
+                'paused',
+                'Execution resumed and paused again during the observation window.',
+                finalState
+            );
+        }
+
+        if (this.executor.getContinuedEventCount() > beforeContinuedCount || finalState.getExecutionState() === 'running') {
+            return this.formatContinueResult(
+                'running',
+                'Execution appears to be running after continue. Use get_debug_state to check when it pauses again or terminates.',
+                finalState
+            );
+        }
+
+        return this.formatContinueResult(
+            'unknown',
+            'Continue command was sent, but no pause, termination, or running signal was observed within the short observation window. Use get_debug_state to re-check the debugger state.',
+            finalState
+        );
+    }
+
+    private formatContinueResult(status: ContinueCompletionReason, message: string, state: DebugState): ContinueResultPayload {
+        return {
+            status,
+            message,
+            state: state.toJSON(),
+        };
     }
 
     /**

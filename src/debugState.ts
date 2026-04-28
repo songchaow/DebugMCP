@@ -10,6 +10,24 @@ export interface StackFrame {
     column?: number;
 }
 
+export type ExecutionState = 'terminated' | 'paused' | 'running';
+
+export interface DebugStateJson {
+    sessionActive: boolean;
+    executionState: ExecutionState;
+    configurationName?: string | null;
+    stackTrace?: string[];
+    breakpoints?: string[];
+    fileFullPath?: string | null;
+    fileName?: string | null;
+    currentLine?: number | null;
+    currentLineContent?: string | null;
+    nextLines?: string[];
+    frameId?: number | null;
+    threadId?: number | null;
+    frameName?: string | null;
+}
+
 /**
  * Represents the current state of a debugging session
  */
@@ -75,6 +93,21 @@ export class DebugState {
     public hasLocationInfo(): boolean {
         return this.fileName !== null && 
                this.currentLine !== null;
+    }
+
+    /**
+     * Get the current execution state in a machine-friendly form.
+     */
+    public getExecutionState(): ExecutionState {
+        if (!this.sessionActive) {
+            return 'terminated';
+        }
+
+        if (this.hasValidContext() || this.hasLocationInfo() || this.frameName !== null || this.stackTrace.length > 0) {
+            return 'paused';
+        }
+
+        return 'running';
     }
 
     /**
@@ -155,24 +188,12 @@ export class DebugState {
     }
 
     /**
-     * Format debug state as a JSON string for structured output
+     * Convert debug state to a structured JSON-friendly object.
      */
-    public toString(): string {
-        const stateObject: {
-            sessionActive: boolean;
-            configurationName?: string | null;
-            stackTrace?: string[];
-            breakpoints?: string[];
-            fileFullPath?: string | null;
-            fileName?: string | null;
-            currentLine?: number | null;
-            currentLineContent?: string | null;
-            nextLines?: string[];
-            frameId?: number | null;
-            threadId?: number | null;
-            frameName?: string | null;
-        } = {
+    public toJSON(): DebugStateJson {
+        const stateObject: DebugStateJson = {
             sessionActive: this.sessionActive,
+            executionState: this.getExecutionState(),
         };
 
         if (this.sessionActive) {
@@ -195,6 +216,13 @@ export class DebugState {
             stateObject.frameName = this.frameName;
         }
 
-        return JSON.stringify(stateObject, null, 2);
+        return stateObject;
+    }
+
+    /**
+     * Format debug state as a JSON string for structured output
+     */
+    public toString(): string {
+        return JSON.stringify(this.toJSON(), null, 2);
     }
 }

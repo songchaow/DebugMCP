@@ -34,6 +34,14 @@ export interface IDebuggingExecutor {
      * location-based state comparison cannot distinguish from "still paused".
      */
     getStopEventCount(session?: vscode.DebugSession): number;
+
+    /**
+     * Returns the total number of DAP `continued` events observed on the given
+     * session (or the currently-active session when none is supplied) since the
+     * session was created. This lets callers distinguish "execution resumed and
+     * is still running" from "no observable state transition happened yet".
+     */
+    getContinuedEventCount(session?: vscode.DebugSession): number;
 }
 
 /**
@@ -49,6 +57,8 @@ export interface IDebuggingExecutor {
 export class DebuggingExecutor implements IDebuggingExecutor {
     /** Count of DAP `stopped` events per session id. */
     private readonly stopEventCounts = new Map<string, number>();
+    /** Count of DAP `continued` events per session id. */
+    private readonly continuedEventCounts = new Map<string, number>();
     /** Disposables created during construction — kept for completeness. */
     private readonly disposables: vscode.Disposable[] = [];
 
@@ -58,6 +68,7 @@ export class DebuggingExecutor implements IDebuggingExecutor {
         const trackerFactory: vscode.DebugAdapterTrackerFactory = {
             createDebugAdapterTracker: (session: vscode.DebugSession) => {
                 this.stopEventCounts.set(session.id, 0);
+                this.continuedEventCounts.set(session.id, 0);
                 return {
                     onDidSendMessage: (message: any) => {
                         // Only DAP events from the adapter to VS Code are relevant here.
@@ -66,9 +77,16 @@ export class DebuggingExecutor implements IDebuggingExecutor {
                             this.stopEventCounts.set(session.id, prev + 1);
                             logger.info(`[DAP] stopped event on session ${session.id} (count=${prev + 1}, reason=${message.body?.reason ?? 'unknown'})`);
                         }
+
+                        if (message && message.type === 'event' && message.event === 'continued') {
+                            const prev = this.continuedEventCounts.get(session.id) ?? 0;
+                            this.continuedEventCounts.set(session.id, prev + 1);
+                            logger.info(`[DAP] continued event on session ${session.id} (count=${prev + 1})`);
+                        }
                     },
                     onExit: () => {
                         this.stopEventCounts.delete(session.id);
+                        this.continuedEventCounts.delete(session.id);
                     },
                     onError: (err: Error) => {
                         logger.info(`[DAP] tracker error on session ${session.id}: ${err.message}`);
@@ -83,6 +101,7 @@ export class DebuggingExecutor implements IDebuggingExecutor {
         // case onExit on the tracker is not invoked (varies by adapter).
         this.disposables.push(vscode.debug.onDidTerminateDebugSession((session) => {
             this.stopEventCounts.delete(session.id);
+            this.continuedEventCounts.delete(session.id);
         }));
     }
 
@@ -92,6 +111,14 @@ export class DebuggingExecutor implements IDebuggingExecutor {
             return 0;
         }
         return this.stopEventCounts.get(target.id) ?? 0;
+    }
+
+    public getContinuedEventCount(session?: vscode.DebugSession): number {
+        const target = session ?? vscode.debug.activeDebugSession;
+        if (!target) {
+            return 0;
+        }
+        return this.continuedEventCounts.get(target.id) ?? 0;
     }
 
     /**

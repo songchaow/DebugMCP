@@ -169,9 +169,17 @@ export class DebugMCPServer {
 
         // Continue execution tool
         server.registerTool('continue_execution', {
-            description: 'Resume program execution until the next breakpoint is hit or the program completes.',
+            description: 'Resume program execution and observe briefly whether it paused again, is still running, or has already completed. If it is still running, call get_debug_state to poll for the next stop.',
         }, async (extra) => {
             const result = await this.debuggingHandler.handleContinue(extra.signal);
+            return { content: [{ type: 'text' as const, text: result }] };
+        });
+
+        // Get current debug state tool
+        server.registerTool('get_debug_state', {
+            description: 'Get the latest debugger state without changing execution. Use this after continue_execution to check whether the session is paused, still running, or has terminated.',
+        }, async (extra) => {
+            const result = await this.debuggingHandler.handleGetDebugState(extra.signal);
             return { content: [{ type: 'text' as const, text: result }] };
         });
 
