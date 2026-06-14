@@ -83,6 +83,20 @@
           "minimum": 0,
           "maximum": 2000,
           "description": "Initial delay in milliseconds to wait for debugger state updates after executing debug commands. Increase this value if you experience state synchronization issues on slower systems. (Default: 300ms)"
+        },
+        "debugmcp.continueObservationWindowMs": {
+          "type": "number",
+          "default": 15000,
+          "minimum": 1000,
+          "maximum": 60000,
+          "description": "Maximum observation window in milliseconds for continue_execution. After continue, the debugger observes whether execution pauses at a breakpoint, finishes, or keeps running. If no breakpoint is hit within this window, a friendly 'still running' result is returned instead of blocking until a global timeout. (Default: 15000ms = 15s)"
+        },
+        "debugmcp.stepObservationTimeoutMs": {
+          "type": "number",
+          "default": 15000,
+          "minimum": 1000,
+          "maximum": 60000,
+          "description": "Maximum observation timeout in milliseconds for step operations (step_over, step_into, step_out). After a step, the debugger waits for the program to pause at the next line. If the program keeps running without pausing (e.g. step_out exits a function and the program continues), this timeout prevents blocking for the full global timeout. (Default: 15000ms = 15s)"
         }
       }
     }

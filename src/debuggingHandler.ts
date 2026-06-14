@@ -7,8 +7,9 @@ import { IDebuggingExecutor } from './debuggingExecutor';
 import { logger } from './utils/logger';
 import { resolveProcessByName } from './utils/processResolver';
 
-const CONTINUE_OBSERVATION_WINDOW_MS = 1500;
-const CONTINUE_POLL_INTERVAL_MS = 100;
+const CONTINUE_DEFAULT_OBSERVATION_WINDOW_MS = 15000; // 15 seconds default
+const STEP_DEFAULT_OBSERVATION_TIMEOUT_MS = 15000; // 15 seconds default
+const CONTINUE_POLL_INTERVAL_MS = 200;
 
 type ContinueCompletionReason = 'paused' | 'running' | 'terminated' | 'unknown';
 
@@ -161,6 +162,22 @@ export class DebuggingHandler implements IDebuggingHandler {
     private getStateUpdateDelay(): number {
         const config = vscode.workspace.getConfiguration('debugmcp');
         return config.get<number>('stateUpdateDelayMs', 300);
+    }
+
+    /**
+     * Get the configured continue observation window from VSCode settings
+     */
+    private getContinueObservationWindowMs(): number {
+        const config = vscode.workspace.getConfiguration('debugmcp');
+        return config.get<number>('continueObservationWindowMs', CONTINUE_DEFAULT_OBSERVATION_WINDOW_MS);
+    }
+
+    /**
+     * Get the configured step observation timeout from VSCode settings
+     */
+    private getStepObservationTimeoutMs(): number {
+        const config = vscode.workspace.getConfiguration('debugmcp');
+        return config.get<number>('stepObservationTimeoutMs', STEP_DEFAULT_OBSERVATION_TIMEOUT_MS);
     }
 
     /**
@@ -726,6 +743,7 @@ export class DebuggingHandler implements IDebuggingHandler {
      *      `stopped` event that we observe in time on every adapter.
      */
     private async waitForStateChange(beforeState: DebugState, signal?: AbortSignal, beforeStopCount?: number): Promise<DebugState> {
+        const stepTimeoutMs = this.getStepObservationTimeoutMs();
         const baseDelay = 1000; // Start with 1 second
         const maxDelay = 1000; // Cap at 1 second
         const startTime = Date.now();
@@ -737,7 +755,7 @@ export class DebuggingHandler implements IDebuggingHandler {
         const stateUpdateDelay = this.getStateUpdateDelay();
         await this.abortableDelay(stateUpdateDelay, signal);
 
-        while (Date.now() - startTime < this.timeoutInSeconds * 1000) {
+        while (Date.now() - startTime < stepTimeoutMs) {
             this.checkAborted(signal);
 
             // Authoritative re-pause signal: DAP `stopped` event count went up.
@@ -775,7 +793,7 @@ export class DebuggingHandler implements IDebuggingHandler {
         }
 
         // If we timeout, return the current state (might be unchanged)
-        logger.info('State change detection timed out, returning current state');
+        logger.info(`Step observation timed out after ${Math.round(stepTimeoutMs / 1000)}s, returning current state`);
         return await this.executor.getCurrentDebugState(this.numNextLines);
     }
 
@@ -791,7 +809,8 @@ export class DebuggingHandler implements IDebuggingHandler {
         beforeContinuedCount: number
     ): Promise<ContinueResultPayload> {
         const stateUpdateDelay = this.getStateUpdateDelay();
-        const deadline = Date.now() + CONTINUE_OBSERVATION_WINDOW_MS;
+        const observationWindowMs = this.getContinueObservationWindowMs();
+        const deadline = Date.now() + observationWindowMs;
 
         await this.abortableDelay(stateUpdateDelay, signal);
 
@@ -827,10 +846,11 @@ export class DebuggingHandler implements IDebuggingHandler {
             }
 
             const currentContinuedCount = this.executor.getContinuedEventCount();
-            if (currentContinuedCount > beforeContinuedCount && currentState.getExecutionState() === 'running') {
+            if (currentContinuedCount > beforeContinuedCount) {
+                const windowSeconds = Math.round(observationWindowMs / 1000);
                 return this.formatContinueResult(
                     'running',
-                    'Execution resumed successfully and is still running. Use get_debug_state to poll until it pauses again or terminates.',
+                    `No breakpoint hit within ${windowSeconds}s observation window. Execution is still running. Use get_debug_state to check when it pauses again.`,
                     currentState
                 );
             }
@@ -838,6 +858,7 @@ export class DebuggingHandler implements IDebuggingHandler {
             await this.abortableDelay(CONTINUE_POLL_INTERVAL_MS, signal);
         }
 
+        const windowSeconds = Math.round(observationWindowMs / 1000);
         const finalState = await this.executor.getCurrentDebugState(this.numNextLines);
         if (!finalState.sessionActive) {
             return this.formatContinueResult(
@@ -850,7 +871,7 @@ export class DebuggingHandler implements IDebuggingHandler {
         if (this.executor.getStopEventCount() > beforeStopCount || this.hasStateChanged(beforeState, finalState)) {
             return this.formatContinueResult(
                 'paused',
-                'Execution resumed and paused again during the observation window.',
+                `Execution paused during the ${windowSeconds}s observation window.`,
                 finalState
             );
         }
@@ -858,14 +879,14 @@ export class DebuggingHandler implements IDebuggingHandler {
         if (this.executor.getContinuedEventCount() > beforeContinuedCount || finalState.getExecutionState() === 'running') {
             return this.formatContinueResult(
                 'running',
-                'Execution appears to be running after continue. Use get_debug_state to check when it pauses again or terminates.',
+                `No breakpoint hit within ${windowSeconds}s observation window. Execution appears to be still running. Use get_debug_state to check when it pauses again.`,
                 finalState
             );
         }
 
         return this.formatContinueResult(
-            'unknown',
-            'Continue command was sent, but no pause, termination, or running signal was observed within the short observation window. Use get_debug_state to re-check the debugger state.',
+            'running',
+            `No breakpoint hit within ${windowSeconds}s observation window. Use get_debug_state to re-check the debugger state.`,
             finalState
         );
     }

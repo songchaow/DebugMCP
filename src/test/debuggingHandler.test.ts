@@ -188,7 +188,7 @@ suite('DebuggingHandler State Change Detection', () => {
 
         assert.strictEqual(result.status, 'running');
         assert.strictEqual(result.state.executionState, 'running');
-        assert.match(result.message, /still running/i);
+        assert.match(result.message, /No breakpoint hit/i);
     });
 
     test('handleContinue should return paused status when debugger stops again immediately', async () => {
