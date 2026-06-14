@@ -362,6 +362,16 @@ export class DebuggingHandler implements IDebuggingHandler {
                 // Wait for debugger state to change
                 const afterState = await this.waitForStateChange(beforeState, signal, beforeStopCount);
 
+                // If state hasn't changed and session is still active, the
+                // step observation window expired without hitting a breakpoint.
+                if (!this.hasStateChanged(beforeState, afterState) && afterState.sessionActive) {
+                    const windowSeconds = Math.round(this.getStepObservationTimeoutMs() / 1000);
+                    return JSON.stringify({
+                        message: `Step completed but no breakpoint was hit within the ${windowSeconds}s observation window. Execution appears to be still running. Use get_debug_state to re-check.`,
+                        state: afterState.toJSON(),
+                    }, null, 2);
+                }
+
                 return afterState.toString();
             } catch (error) {
                 throw new Error(`Error executing step over: ${error}`);
@@ -388,6 +398,14 @@ export class DebuggingHandler implements IDebuggingHandler {
                 // Wait for debugger state to change
                 const afterState = await this.waitForStateChange(beforeState, signal, beforeStopCount);
 
+                if (!this.hasStateChanged(beforeState, afterState) && afterState.sessionActive) {
+                    const windowSeconds = Math.round(this.getStepObservationTimeoutMs() / 1000);
+                    return JSON.stringify({
+                        message: `Step completed but no breakpoint was hit within the ${windowSeconds}s observation window. Execution appears to be still running. Use get_debug_state to re-check.`,
+                        state: afterState.toJSON(),
+                    }, null, 2);
+                }
+
                 return afterState.toString();
             } catch (error) {
                 throw new Error(`Error executing step into: ${error}`);
@@ -413,6 +431,14 @@ export class DebuggingHandler implements IDebuggingHandler {
 
                 // Wait for debugger state to change
                 const afterState = await this.waitForStateChange(beforeState, signal, beforeStopCount);
+
+                if (!this.hasStateChanged(beforeState, afterState) && afterState.sessionActive) {
+                    const windowSeconds = Math.round(this.getStepObservationTimeoutMs() / 1000);
+                    return JSON.stringify({
+                        message: `Step completed but no breakpoint was hit within the ${windowSeconds}s observation window. Execution appears to be still running. Use get_debug_state to re-check.`,
+                        state: afterState.toJSON(),
+                    }, null, 2);
+                }
 
                 return afterState.toString();
             } catch (error) {
